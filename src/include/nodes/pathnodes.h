@@ -68,7 +68,7 @@
  * nullable side of a semijoin unique, and the input rel of the query's
  * grouping step otherwise, since a grouped rel takes its pgs_mask from its
  * input.  Unsetting PGS_AGG_HASHED or PGS_AGG_SORTED disables Agg paths of
- * that strategy.  Unsetting PGS_CONSIDER_EAGER_AGG prevents eager
+ * that strategy; PGS_AGG_SORTED also covers Group paths.  Unsetting PGS_CONSIDER_EAGER_AGG prevents eager
  * aggregation from placing a partial aggregate directly on top of the rel,
  * though a partial aggregate placed lower down can still be joined to it.
  * Unsetting PGS_AGG_WITHOUT_EAGER disables grouping paths that don't use a

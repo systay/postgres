@@ -3375,7 +3375,8 @@ cost_group(Path *path, PlannerInfo *root,
 	}
 
 	path->rows = output_tuples;
-	path->disabled_nodes = input_disabled_nodes + (enable_groupagg ? 0 : 1);
+	path->disabled_nodes = input_disabled_nodes +
+		((path->parent->pgs_mask & PGS_AGG_SORTED) != 0 ? 0 : 1);
 	path->startup_cost = startup_cost;
 	path->total_cost = total_cost;
 }
