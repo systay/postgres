@@ -28,7 +28,7 @@ EXPLAIN (COSTS OFF, PLAN_ADVICE)
 SET LOCAL pg_plan_advice.advice = 'hash_agg(f)';
 EXPLAIN (COSTS OFF, PLAN_ADVICE)
 	SELECT dim_id, sum(val) FROM agg_fact f GROUP BY dim_id;
--- Advising both allows both.
+-- Advising both allows both; the one not used is reported as failed.
 SET LOCAL pg_plan_advice.advice = 'hash_agg(f) group_agg(f)';
 EXPLAIN (COSTS OFF, PLAN_ADVICE)
 	SELECT dim_id, sum(val) FROM agg_fact f GROUP BY dim_id;
@@ -72,7 +72,8 @@ EXPLAIN (COSTS OFF, PLAN_ADVICE)
 	  FROM agg_fact f JOIN agg_dim d ON f.dim_id = d.id GROUP BY d.name;
 COMMIT;
 
--- With three tables, forbidding the lowest placement can move it up.
+-- With three tables, forbidding the lowest placement leaves the planner free
+-- to place a partial aggregate higher up, or nowhere.
 EXPLAIN (COSTS OFF, PLAN_ADVICE)
 	SELECT d.name, sum(f.val)
 	  FROM agg_fact f JOIN agg_dim d ON f.dim_id = d.id
@@ -80,6 +81,12 @@ EXPLAIN (COSTS OFF, PLAN_ADVICE)
 	 GROUP BY d.name;
 BEGIN;
 SET LOCAL pg_plan_advice.advice = 'no_eager_agg(f)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT d.name, sum(f.val)
+	  FROM agg_fact f JOIN agg_dim d ON f.dim_id = d.id
+	  JOIN agg_other o ON o.dim_id = d.id
+	 GROUP BY d.name;
+SET LOCAL pg_plan_advice.advice = 'eager_agg((f d)) no_eager_agg(o)';
 EXPLAIN (COSTS OFF, PLAN_ADVICE)
 	SELECT d.name, sum(f.val)
 	  FROM agg_fact f JOIN agg_dim d ON f.dim_id = d.id

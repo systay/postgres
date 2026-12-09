@@ -419,7 +419,9 @@ pgpa_walk_recursively(pgpa_plan_walker_context *walker, Plan *plan,
 	 * Aggregation steps are query features too, except within set operations,
 	 * for the same reason that we don't collect RTIs there.
 	 */
-	if (!within_setop && (IsA(plan, Agg) || IsA(plan, Group)))
+	if (!within_setop &&
+		(IsA(plan, Agg) || IsA(plan, Group) ||
+		 (IsA(plan, Unique) && within_join_problem)))
 		active_query_features =
 			pgpa_add_agg_features(walker, plan, within_join_problem,
 								  active_query_features);
@@ -765,7 +767,9 @@ pgpa_add_feature(pgpa_plan_walker_context *walker,
 
 /*
  * Create the query features for an Agg or Group node, if it groups rows,
- * and return a new list of active query features that includes them.
+ * or for a Unique node that makes the nullable side of a semijoin unique by
+ * sorting, and return a new list of active query features that includes
+ * them.
  *
  * Its strategy becomes a PGPAQF_HASH_AGG or PGPAQF_GROUP_AGG feature; a
  * mixed-strategy Agg for grouping sets both hashes and sorts, so it becomes
@@ -789,6 +793,12 @@ pgpa_add_agg_features(pgpa_plan_walker_context *walker, Plan *plan,
 		strategy = AGG_SORTED;
 		aggsplit = AGGSPLIT_SIMPLE;
 		numCols = ((Group *) plan)->numCols;
+	}
+	else if (IsA(plan, Unique))
+	{
+		strategy = AGG_SORTED;
+		aggsplit = AGGSPLIT_SIMPLE;
+		numCols = ((Unique *) plan)->numCols;
 	}
 	else
 	{

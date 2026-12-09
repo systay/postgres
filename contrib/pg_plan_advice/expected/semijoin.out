@@ -36,8 +36,9 @@ SELECT * FROM sj_wide
    NESTED_LOOP_PLAIN(sj_wide)
    INDEX_SCAN(sj_wide public.sj_wide_pkey)
    SEMIJOIN_UNIQUE("*VALUES*")
+   HASH_AGG("*VALUES*")
    NO_GATHER(sj_wide "*VALUES*")
-(13 rows)
+(14 rows)
 
 -- If we ask for a unique semijoin, we should get the same plan as with
 -- no advice. If we ask for a non-unique semijoin, we should see a Semi
@@ -63,8 +64,9 @@ SELECT * FROM sj_wide
    NESTED_LOOP_PLAIN(sj_wide)
    INDEX_SCAN(sj_wide public.sj_wide_pkey)
    SEMIJOIN_UNIQUE("*VALUES*")
+   HASH_AGG("*VALUES*")
    NO_GATHER(sj_wide "*VALUES*")
-(15 rows)
+(16 rows)
 
 SET LOCAL pg_plan_advice.advice = 'semijoin_non_unique("*VALUES*")';
 EXPLAIN (COSTS OFF, PLAN_ADVICE)
@@ -134,8 +136,9 @@ SELECT * FROM sj_narrow
    HASH_JOIN("*VALUES*")
    SEQ_SCAN(sj_narrow)
    SEMIJOIN_UNIQUE("*VALUES*")
+   HASH_AGG("*VALUES*")
    NO_GATHER(sj_narrow "*VALUES*")
-(15 rows)
+(16 rows)
 
 SET LOCAL pg_plan_advice.advice = 'semijoin_non_unique("*VALUES*")';
 EXPLAIN (COSTS OFF, PLAN_ADVICE)
@@ -178,8 +181,9 @@ SELECT * FROM generate_series(1,1000) g
    HASH_JOIN(sj_narrow)
    SEQ_SCAN(sj_narrow)
    SEMIJOIN_UNIQUE(sj_narrow)
+   HASH_AGG(sj_narrow)
    NO_GATHER(g sj_narrow)
-(13 rows)
+(14 rows)
 
 -- We should be able to force a plan with or without the make-unique strategy,
 -- with either side as the driving table.
@@ -204,8 +208,9 @@ SELECT * FROM generate_series(1,1000) g
    HASH_JOIN(sj_narrow)
    SEQ_SCAN(sj_narrow)
    SEMIJOIN_UNIQUE(sj_narrow)
+   HASH_AGG(sj_narrow)
    NO_GATHER(g sj_narrow)
-(15 rows)
+(16 rows)
 
 SET LOCAL pg_plan_advice.advice = 'semijoin_non_unique(sj_narrow)';
 EXPLAIN (COSTS OFF, PLAN_ADVICE)
@@ -249,8 +254,9 @@ SELECT * FROM generate_series(1,1000) g
    HASH_JOIN(g)
    SEQ_SCAN(sj_narrow)
    SEMIJOIN_UNIQUE(sj_narrow)
+   HASH_AGG(sj_narrow)
    NO_GATHER(g sj_narrow)
-(16 rows)
+(17 rows)
 
 SET LOCAL pg_plan_advice.advice = 'semijoin_non_unique(sj_narrow) join_order(sj_narrow)';
 EXPLAIN (COSTS OFF, PLAN_ADVICE)
@@ -298,8 +304,9 @@ SELECT * FROM generate_series(1,1000) g
    NESTED_LOOP_PLAIN(g)
    SEQ_SCAN(sj_narrow)
    SEMIJOIN_UNIQUE(sj_narrow)
+   HASH_AGG(sj_narrow)
    NO_GATHER(g sj_narrow)
-(15 rows)
+(16 rows)
 
 SET LOCAL pg_plan_advice.advice = 'semijoin_non_unique(g)';
 EXPLAIN (COSTS OFF, PLAN_ADVICE)
@@ -321,8 +328,9 @@ SELECT * FROM generate_series(1,1000) g
    NESTED_LOOP_PLAIN(g)
    SEQ_SCAN(sj_narrow)
    SEMIJOIN_UNIQUE(sj_narrow)
+   HASH_AGG(sj_narrow)
    NO_GATHER(g sj_narrow)
-(15 rows)
+(16 rows)
 
 COMMIT;
 -- Test conflicting advice.
@@ -348,8 +356,9 @@ SELECT * FROM generate_series(1,1000) g
    HASH_JOIN(sj_narrow)
    SEQ_SCAN(sj_narrow)
    SEMIJOIN_UNIQUE(sj_narrow)
+   HASH_AGG(sj_narrow)
    NO_GATHER(g sj_narrow)
-(16 rows)
+(17 rows)
 
 COMMIT;
 -- Try applying SEMIJOIN_UNIQUE() to a non-semijoin.

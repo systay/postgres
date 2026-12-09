@@ -240,7 +240,8 @@ set of relations whose rows an aggregation step groups; that step should
 hash or sort, respectively. This covers the grouping step of a query level,
 whose argument is every relation in that level; a partial aggregate placed
 by eager aggregation, whose argument is the relations beneath it; and the
-aggregate that makes the nullable side of a semijoin unique. A partial
+aggregate or sort-based Unique step that makes the nullable side of a
+semijoin unique. A partial
 aggregate and the aggregate that finalizes it cover the same relations, so
 when one hashes and the other sorts, the advice names those relations in
 both HASH_AGG() and GROUP_AGG(), and either strategy is then allowed for
