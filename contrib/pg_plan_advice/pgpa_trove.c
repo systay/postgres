@@ -204,6 +204,10 @@ pgpa_build_trove(List *advice_items)
 			case PGPA_TAG_GATHER:
 			case PGPA_TAG_GATHER_MERGE:
 			case PGPA_TAG_NO_GATHER:
+			case PGPA_TAG_EAGER_AGG:
+			case PGPA_TAG_GROUP_AGG:
+			case PGPA_TAG_HASH_AGG:
+			case PGPA_TAG_NO_EAGER_AGG:
 
 				/*
 				 * Advice about a RelOptInfo relevant to both scans and joins.

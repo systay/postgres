@@ -35,12 +35,18 @@ pgpa_cstring_advice_tag(pgpa_advice_tag_type advice_tag)
 			return "BITMAP_HEAP_SCAN";
 		case PGPA_TAG_DO_NOT_SCAN:
 			return "DO_NOT_SCAN";
+		case PGPA_TAG_EAGER_AGG:
+			return "EAGER_AGG";
 		case PGPA_TAG_FOREIGN_JOIN:
 			return "FOREIGN_JOIN";
 		case PGPA_TAG_GATHER:
 			return "GATHER";
 		case PGPA_TAG_GATHER_MERGE:
 			return "GATHER_MERGE";
+		case PGPA_TAG_GROUP_AGG:
+			return "GROUP_AGG";
+		case PGPA_TAG_HASH_AGG:
+			return "HASH_AGG";
 		case PGPA_TAG_HASH_JOIN:
 			return "HASH_JOIN";
 		case PGPA_TAG_INDEX_ONLY_SCAN:
@@ -59,6 +65,8 @@ pgpa_cstring_advice_tag(pgpa_advice_tag_type advice_tag)
 			return "NESTED_LOOP_MEMOIZE";
 		case PGPA_TAG_NESTED_LOOP_PLAIN:
 			return "NESTED_LOOP_PLAIN";
+		case PGPA_TAG_NO_EAGER_AGG:
+			return "NO_EAGER_AGG";
 		case PGPA_TAG_NO_GATHER:
 			return "NO_GATHER";
 		case PGPA_TAG_PARTITIONWISE:
@@ -99,6 +107,10 @@ pgpa_parse_advice_tag(const char *tag, bool *fail)
 			if (strcmp(tag, "do_not_scan") == 0)
 				return PGPA_TAG_DO_NOT_SCAN;
 			break;
+		case 'e':
+			if (strcmp(tag, "eager_agg") == 0)
+				return PGPA_TAG_EAGER_AGG;
+			break;
 		case 'f':
 			if (strcmp(tag, "foreign_join") == 0)
 				return PGPA_TAG_FOREIGN_JOIN;
@@ -108,8 +120,12 @@ pgpa_parse_advice_tag(const char *tag, bool *fail)
 				return PGPA_TAG_GATHER;
 			if (strcmp(tag, "gather_merge") == 0)
 				return PGPA_TAG_GATHER_MERGE;
+			if (strcmp(tag, "group_agg") == 0)
+				return PGPA_TAG_GROUP_AGG;
 			break;
 		case 'h':
+			if (strcmp(tag, "hash_agg") == 0)
+				return PGPA_TAG_HASH_AGG;
 			if (strcmp(tag, "hash_join") == 0)
 				return PGPA_TAG_HASH_JOIN;
 			break;
@@ -136,6 +152,8 @@ pgpa_parse_advice_tag(const char *tag, bool *fail)
 				return PGPA_TAG_NESTED_LOOP_MEMOIZE;
 			if (strcmp(tag, "nested_loop_plain") == 0)
 				return PGPA_TAG_NESTED_LOOP_PLAIN;
+			if (strcmp(tag, "no_eager_agg") == 0)
+				return PGPA_TAG_NO_EAGER_AGG;
 			if (strcmp(tag, "no_gather") == 0)
 				return PGPA_TAG_NO_GATHER;
 			break;

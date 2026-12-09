@@ -52,6 +52,8 @@ static void pgpa_output_query_feature(pgpa_output_context *context,
 static void pgpa_output_simple_strategy(pgpa_output_context *context,
 										char *strategy,
 										List *relid_sets);
+static void pgpa_output_no_eager_agg(pgpa_output_context *context,
+									 Bitmapset *relids);
 static void pgpa_output_no_gather(pgpa_output_context *context,
 								  Bitmapset *relids);
 static void pgpa_output_do_not_scan(pgpa_output_context *context,
@@ -152,9 +154,16 @@ pgpa_output_advice(StringInfo buf, pgpa_plan_walker_context *walker,
 		if (c != PGPA_SCAN_ORDINARY)
 			pgpa_output_scan_strategy(&context, c, walker->scans[c]);
 
-	/* Emit query feature advice. */
+	/*
+	 * Emit query feature advice. PGPAQF_GROUPING is only used to work out
+	 * NO_EAGER_AGG advice.
+	 */
 	for (int t = 0; t < NUM_PGPA_QF_TYPES; ++t)
-		pgpa_output_query_feature(&context, t, walker->query_features[t]);
+		if (t != PGPAQF_GROUPING)
+			pgpa_output_query_feature(&context, t, walker->query_features[t]);
+
+	/* Emit NO_EAGER_AGG advice. */
+	pgpa_output_no_eager_agg(&context, walker->no_eager_agg_scans);
 
 	/* Emit NO_GATHER advice. */
 	pgpa_output_no_gather(&context, walker->no_gather_scans);
@@ -385,6 +394,22 @@ pgpa_output_simple_strategy(pgpa_output_context *context, char *strategy,
 }
 
 /*
+ * Output NO_EAGER_AGG advice for all relations on top of which no partial
+ * aggregate may be placed.
+ */
+static void
+pgpa_output_no_eager_agg(pgpa_output_context *context, Bitmapset *relids)
+{
+	if (relids == NULL)
+		return;
+	if (context->buf->len > 0)
+		appendStringInfoChar(context->buf, '\n');
+	appendStringInfoString(context->buf, "NO_EAGER_AGG(");
+	pgpa_output_relations(context, context->buf, relids);
+	appendStringInfoChar(context->buf, ')');
+}
+
+/*
  * Output NO_GATHER advice for all relations not appearing beneath any
  * Gather or Gather Merge node.
  */
@@ -535,6 +560,15 @@ pgpa_cstring_query_feature_type(pgpa_qf_type type)
 			return "SEMIJOIN_NON_UNIQUE";
 		case PGPAQF_SEMIJOIN_UNIQUE:
 			return "SEMIJOIN_UNIQUE";
+		case PGPAQF_EAGER_AGG:
+			return "EAGER_AGG";
+		case PGPAQF_GROUP_AGG:
+			return "GROUP_AGG";
+		case PGPAQF_HASH_AGG:
+			return "HASH_AGG";
+		case PGPAQF_GROUPING:
+			/* not emitted as advice */
+			break;
 	}
 
 
