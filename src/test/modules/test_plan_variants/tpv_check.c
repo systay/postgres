@@ -135,6 +135,8 @@ static int	nesting_level = 0;
 static int	planner_depth = 0;
 static bool in_check = false;
 static tpv_pending *pending = NULL;
+static tpv_pending *claimed = NULL; /* started, waiting to run to the end */
+static MemoryContext claimed_cxt = NULL;
 static int	next_serial = 0;
 static MemoryContext pending_cxt = NULL;
 static tpv_stats stats;
@@ -502,6 +504,7 @@ run_variant(tpv_pending *p, const char *advice, ParamListInfo params,
 		timed_out = false;
 		if (tpv_variant_timeout > 0)
 			enable_timeout_after(timeout_id, tpv_variant_timeout);
+
 		/*
 		 * Bypass the executor hooks: extensions such as pg_stat_statements
 		 * and auto_explain must not see the variants, or their output would
@@ -774,21 +777,133 @@ tpv_planner(Query *parse, const char *query_string, int cursorOptions,
 	return result;
 }
 
+/* Does the plan carry this serial tag from tpv_planner? */
 static bool
-is_pending_plan(PlannedStmt *pstmt)
+plan_has_serial(PlannedStmt *pstmt, int serial)
 {
 	foreach_node(DefElem, def, pstmt->extension_state)
 	{
 		if (strcmp(def->defname, "test_plan_variants") == 0)
-			return intVal(def->arg) == pending->serial;
+			return intVal(def->arg) == serial;
 	}
 	return false;
+}
+
+/* Forget the claimed query, if any. */
+static void
+drop_claimed(void)
+{
+	claimed = NULL;
+	if (claimed_cxt != NULL)
+	{
+		MemoryContextDelete(claimed_cxt);
+		claimed_cxt = NULL;
+	}
+}
+
+/* Run the saved query under all its plan variants and compare results. */
+static void
+run_check(tpv_pending *p, QueryDesc *queryDesc)
+{
+	if (!exit_callback_registered)
+	{
+		before_shmem_exit(log_summary, (Datum) 0);
+		exit_callback_registered = true;
+	}
+	if (!timeout_registered)
+	{
+		timeout_id = RegisterTimeout(USER_TIMEOUT, timeout_handler);
+		timeout_registered = true;
+	}
+
+	/*
+	 * Under SERIALIZABLE every variant takes its own predicate locks, and
+	 * rolling back the subtransaction does not release them.
+	 */
+	if (p->skip == TPV_SKIP_NONE && IsolationIsSerializable())
+		p->skip = TPV_SKIP_SERIALIZABLE;
+
+	stats.seen++;
+	if (p->skip != TPV_SKIP_NONE)
+		stats.skipped[p->skip]++;
+	else
+	{
+		MemoryContext oldcxt = CurrentMemoryContext;
+		ResourceOwner oldowner = CurrentResourceOwner;
+		MemoryContext cxt = AllocSetContextCreate(CurrentMemoryContext,
+												  "tpv check",
+												  ALLOCSET_DEFAULT_SIZES);
+
+		planner_hook_type save_planner = planner_hook;
+		ExecutorStart_hook_type save_start = ExecutorStart_hook;
+		ExecutorRun_hook_type save_run = ExecutorRun_hook;
+		ExecutorFinish_hook_type save_finish = ExecutorFinish_hook;
+		ExecutorEnd_hook_type save_end = ExecutorEnd_hook;
+
+		/*
+		 * Hide the variants from other extensions, such as pg_stat_statements
+		 * counting plans and calls: not only the statement itself but also
+		 * any statement it runs, like the body of a SQL function, which is
+		 * planned and executed through these hooks.  Our own hooks do nothing
+		 * while in_check is set.
+		 */
+		planner_hook = NULL;
+		ExecutorStart_hook = NULL;
+		ExecutorRun_hook = NULL;
+		ExecutorFinish_hook = NULL;
+		ExecutorEnd_hook = NULL;
+
+		/*
+		 * A failure in the checker itself must not reach the client: it would
+		 * change the output the regression suite compares.
+		 */
+		in_check = true;
+		BeginInternalSubTransaction(NULL);
+		MemoryContextSwitchTo(cxt);
+		PG_TRY();
+		{
+			check_query(p, queryDesc->params, queryDesc->snapshot);
+			ReleaseCurrentSubTransaction();
+			MemoryContextSwitchTo(oldcxt);
+			CurrentResourceOwner = oldowner;
+		}
+		PG_CATCH();
+		{
+			ErrorData  *edata;
+
+			MemoryContextSwitchTo(oldcxt);
+			edata = CopyErrorData();
+			FlushErrorState();
+			RollbackAndReleaseCurrentSubTransaction();
+			MemoryContextSwitchTo(oldcxt);
+			CurrentResourceOwner = oldowner;
+			in_check = false;
+			planner_hook = save_planner;
+			ExecutorStart_hook = save_start;
+			ExecutorRun_hook = save_run;
+			ExecutorFinish_hook = save_finish;
+			ExecutorEnd_hook = save_end;
+			if (edata->sqlerrcode == ERRCODE_QUERY_CANCELED)
+				ReThrowError(edata);
+			stats.checker_error++;
+			report("checker-error", p, NULL, NULL, edata->message);
+		}
+		PG_END_TRY();
+		planner_hook = save_planner;
+		ExecutorStart_hook = save_start;
+		ExecutorRun_hook = save_run;
+		ExecutorFinish_hook = save_finish;
+		ExecutorEnd_hook = save_end;
+		in_check = false;
+		MemoryContextDelete(cxt);
+	}
 }
 
 static void
 tpv_ExecutorStart(QueryDesc *queryDesc, int eflags)
 {
-	if (pending != NULL && is_pending_plan(queryDesc->plannedstmt) &&
+	if (pending != NULL && plan_has_serial(queryDesc->plannedstmt,
+										   pending->serial) &&
 		queryDesc->sourceText != NULL && queryDesc->snapshot != NULL &&
 		strcmp(pending->query_string, queryDesc->sourceText) == 0 &&
 		!in_check && nesting_level == 0 &&
@@ -798,99 +913,27 @@ tpv_ExecutorStart(QueryDesc *queryDesc, int eflags)
 		tpv_pending *p = pending;
 
 		pending = NULL;
-		if (!exit_callback_registered)
-		{
-			before_shmem_exit(log_summary, (Datum) 0);
-			exit_callback_registered = true;
-		}
-		if (!timeout_registered)
-		{
-			timeout_id = RegisterTimeout(USER_TIMEOUT, timeout_handler);
-			timeout_registered = true;
-		}
 
 		/*
-		 * Under SERIALIZABLE every variant takes its own predicate locks,
-		 * and rolling back the subtransaction does not release them.
+		 * Check a cursor now: its rows are fetched piecemeal, maybe only when
+		 * the transaction commits, which is no place to run variants.
+		 * Anything else is checked once it has run to completion, so that the
+		 * variants come after the statement itself and don't change what it
+		 * observes, such as whether a SQL function's plan was already cached.
 		 */
-		if (p->skip == TPV_SKIP_NONE && IsolationIsSerializable())
-			p->skip = TPV_SKIP_SERIALIZABLE;
-
-		stats.seen++;
-		if (p->skip != TPV_SKIP_NONE)
-			stats.skipped[p->skip]++;
+		if ((p->cursor_options & (CURSOR_OPT_SCROLL | CURSOR_OPT_NO_SCROLL)) != 0)
+		{
+			run_check(p, queryDesc);
+			MemoryContextReset(pending_cxt);
+		}
 		else
 		{
-			MemoryContext oldcxt = CurrentMemoryContext;
-			ResourceOwner oldowner = CurrentResourceOwner;
-			MemoryContext cxt = AllocSetContextCreate(CurrentMemoryContext,
-													  "tpv check",
-													  ALLOCSET_DEFAULT_SIZES);
-
-			planner_hook_type save_planner = planner_hook;
-			ExecutorStart_hook_type save_start = ExecutorStart_hook;
-			ExecutorRun_hook_type save_run = ExecutorRun_hook;
-			ExecutorFinish_hook_type save_finish = ExecutorFinish_hook;
-			ExecutorEnd_hook_type save_end = ExecutorEnd_hook;
-
-			/*
-			 * Hide the variants from other extensions, such as
-			 * pg_stat_statements counting plans and calls: not only the
-			 * statement itself but also any statement it runs, like the body
-			 * of a SQL function, which is planned and executed through these
-			 * hooks.  Our own hooks do nothing while in_check is set.
-			 */
-			planner_hook = NULL;
-			ExecutorStart_hook = NULL;
-			ExecutorRun_hook = NULL;
-			ExecutorFinish_hook = NULL;
-			ExecutorEnd_hook = NULL;
-
-			/*
-			 * A failure in the checker itself must not reach the client: it
-			 * would change the output the regression suite compares.
-			 */
-			in_check = true;
-			BeginInternalSubTransaction(NULL);
-			MemoryContextSwitchTo(cxt);
-			PG_TRY();
-			{
-				check_query(p, queryDesc->params, queryDesc->snapshot);
-				ReleaseCurrentSubTransaction();
-				MemoryContextSwitchTo(oldcxt);
-				CurrentResourceOwner = oldowner;
-			}
-			PG_CATCH();
-			{
-				ErrorData  *edata;
-
-				MemoryContextSwitchTo(oldcxt);
-				edata = CopyErrorData();
-				FlushErrorState();
-				RollbackAndReleaseCurrentSubTransaction();
-				MemoryContextSwitchTo(oldcxt);
-				CurrentResourceOwner = oldowner;
-				in_check = false;
-				planner_hook = save_planner;
-				ExecutorStart_hook = save_start;
-				ExecutorRun_hook = save_run;
-				ExecutorFinish_hook = save_finish;
-				ExecutorEnd_hook = save_end;
-				if (edata->sqlerrcode == ERRCODE_QUERY_CANCELED)
-					ReThrowError(edata);
-				stats.checker_error++;
-				report("checker-error", p, NULL, NULL, edata->message);
-			}
-			PG_END_TRY();
-			planner_hook = save_planner;
-			ExecutorStart_hook = save_start;
-			ExecutorRun_hook = save_run;
-			ExecutorFinish_hook = save_finish;
-			ExecutorEnd_hook = save_end;
-			in_check = false;
-			MemoryContextDelete(cxt);
+			/* A claimed query that never ran to completion is abandoned. */
+			drop_claimed();
+			claimed = p;
+			claimed_cxt = pending_cxt;
+			pending_cxt = NULL;
 		}
-		MemoryContextReset(pending_cxt);
 	}
 
 	if (prev_ExecutorStart)
@@ -906,6 +949,21 @@ tpv_ExecutorStart(QueryDesc *queryDesc, int eflags)
 static void
 tpv_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 {
+	tpv_pending *p = NULL;
+
+	/*
+	 * Only a run that fetches every row completes the statement; one that
+	 * fetches a limited number, as a client may ask for, leaves it unchecked.
+	 */
+	if (claimed != NULL && !in_check && nesting_level == 0 &&
+		plan_has_serial(queryDesc->plannedstmt, claimed->serial))
+	{
+		if (count == 0 && ScanDirectionIsForward(direction))
+			p = claimed;
+		else
+			drop_claimed();
+	}
+
 	nesting_level++;
 	PG_TRY();
 	{
@@ -919,6 +977,12 @@ tpv_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 		nesting_level--;
 	}
 	PG_END_TRY();
+
+	if (p != NULL)
+	{
+		run_check(p, queryDesc);
+		drop_claimed();
+	}
 }
 
 static void
