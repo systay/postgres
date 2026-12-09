@@ -51,12 +51,16 @@ typedef enum tpv_skip
 	TPV_SKIP_NESTED_LIMIT,		/* LIMIT or DISTINCT ON below the top */
 	TPV_SKIP_WINDOW,			/* window functions: order often partial */
 	TPV_SKIP_ORDERED_AGG,		/* array_agg and friends without ORDER BY */
+	TPV_SKIP_UNORDERED_ARRAY,	/* ARRAY(SELECT ...) without a total order */
+	TPV_SKIP_NONDET_COLLATION,	/* grouping under a nondeterministic collation */
+	TPV_SKIP_SERIALIZABLE,		/* variants would add predicate locks */
 	TPV_NUM_SKIPS
 } tpv_skip;
 
 static const char *const skip_names[] = {
 	"none", "volatile", "row_marks", "writes", "tablesample",
-	"nested_limit", "window", "ordered_agg",
+	"nested_limit", "window", "ordered_agg", "unordered_array",
+	"nondet_collation", "serializable",
 };
 
 /* The query saved at planning time, waiting for its execution. */
@@ -134,8 +138,33 @@ static const char *const ordered_aggs[] = {
 	"json_object_agg_strict", "jsonb_object_agg_strict",
 	"json_object_agg_unique", "jsonb_object_agg_unique",
 	"json_object_agg_unique_strict", "jsonb_object_agg_unique_strict",
-	"xmlagg",
+	"xmlagg", "any_value",
 };
+
+static bool fully_ordered(Query *q);
+
+/*
+ * Values that are equal under a nondeterministic collation can differ in
+ * their text, and which one a group or a min() returns depends on the plan.
+ */
+static bool
+nondeterministic(Oid collid)
+{
+	return OidIsValid(collid) && !get_collation_isdeterministic(collid);
+}
+
+static bool
+groups_nondeterministic(Query *q, List *clauses)
+{
+	foreach_node(SortGroupClause, sgc, clauses)
+	{
+		TargetEntry *tle = get_sortgroupclause_tle(sgc, q->targetList);
+
+		if (nondeterministic(exprCollation((Node *) tle->expr)))
+			return true;
+	}
+	return false;
+}
 
 typedef struct scan_state
 {
@@ -164,6 +193,9 @@ scan_walker(Node *node, scan_state *st)
 				 (q->limitCount != NULL || q->limitOffset != NULL ||
 				  q->hasDistinctOn))
 			st->skip = TPV_SKIP_NESTED_LIMIT;
+		else if (groups_nondeterministic(q, q->groupClause) ||
+				 groups_nondeterministic(q, q->distinctClause))
+			st->skip = TPV_SKIP_NONDET_COLLATION;
 		if (st->skip != TPV_SKIP_NONE)
 			return true;
 
@@ -186,18 +218,50 @@ scan_walker(Node *node, scan_state *st)
 		return false;
 	}
 
-	/* These aggregates return their input order, which plans may change. */
-	if (IsA(node, Aggref) && ((Aggref *) node)->aggorder == NIL)
+	/* ARRAY(SELECT ...) keeps its rows in the order the plan returns. */
+	if (IsA(node, SubLink) &&
+		((SubLink *) node)->subLinkType == ARRAY_SUBLINK &&
+		!fully_ordered(castNode(Query, ((SubLink *) node)->subselect)))
 	{
-		char	   *name = get_func_name(((Aggref *) node)->aggfnoid);
+		st->skip = TPV_SKIP_UNORDERED_ARRAY;
+		return true;
+	}
 
-		for (int i = 0; name != NULL && i < lengthof(ordered_aggs); i++)
+	/* UNION, INTERSECT and EXCEPT keep one of the equal values. */
+	if (IsA(node, SetOperationStmt) && !((SetOperationStmt *) node)->all)
+	{
+		foreach_oid(collid, ((SetOperationStmt *) node)->colCollations)
+		{
+			if (nondeterministic(collid))
+			{
+				st->skip = TPV_SKIP_NONDET_COLLATION;
+				return true;
+			}
+		}
+	}
+
+	if (IsA(node, Aggref))
+	{
+		Aggref	   *agg = (Aggref *) node;
+		char	   *name = get_func_name(agg->aggfnoid);
+
+		/* These aggregates return their input order, which plans may change. */
+		for (int i = 0; agg->aggorder == NIL && name != NULL &&
+			 i < lengthof(ordered_aggs); i++)
 		{
 			if (strcmp(name, ordered_aggs[i]) == 0)
 			{
 				st->skip = TPV_SKIP_ORDERED_AGG;
 				return true;
 			}
+		}
+
+		/* min() and max() return one of the values that compare equal. */
+		if (name != NULL && nondeterministic(agg->inputcollid) &&
+			(strcmp(name, "min") == 0 || strcmp(name, "max") == 0))
+		{
+			st->skip = TPV_SKIP_NONDET_COLLATION;
+			return true;
 		}
 	}
 
@@ -677,6 +741,13 @@ tpv_ExecutorStart(QueryDesc *queryDesc, int eflags)
 			timeout_id = RegisterTimeout(USER_TIMEOUT, timeout_handler);
 			timeout_registered = true;
 		}
+
+		/*
+		 * Under SERIALIZABLE every variant takes its own predicate locks,
+		 * and rolling back the subtransaction does not release them.
+		 */
+		if (p->skip == TPV_SKIP_NONE && IsolationIsSerializable())
+			p->skip = TPV_SKIP_SERIALIZABLE;
 
 		stats.seen++;
 		if (p->skip != TPV_SKIP_NONE)
