@@ -827,6 +827,25 @@ tpv_ExecutorStart(QueryDesc *queryDesc, int eflags)
 													  "tpv check",
 													  ALLOCSET_DEFAULT_SIZES);
 
+			planner_hook_type save_planner = planner_hook;
+			ExecutorStart_hook_type save_start = ExecutorStart_hook;
+			ExecutorRun_hook_type save_run = ExecutorRun_hook;
+			ExecutorFinish_hook_type save_finish = ExecutorFinish_hook;
+			ExecutorEnd_hook_type save_end = ExecutorEnd_hook;
+
+			/*
+			 * Hide the variants from other extensions, such as
+			 * pg_stat_statements counting plans and calls: not only the
+			 * statement itself but also any statement it runs, like the body
+			 * of a SQL function, which is planned and executed through these
+			 * hooks.  Our own hooks do nothing while in_check is set.
+			 */
+			planner_hook = NULL;
+			ExecutorStart_hook = NULL;
+			ExecutorRun_hook = NULL;
+			ExecutorFinish_hook = NULL;
+			ExecutorEnd_hook = NULL;
+
 			/*
 			 * A failure in the checker itself must not reach the client: it
 			 * would change the output the regression suite compares.
@@ -852,12 +871,22 @@ tpv_ExecutorStart(QueryDesc *queryDesc, int eflags)
 				MemoryContextSwitchTo(oldcxt);
 				CurrentResourceOwner = oldowner;
 				in_check = false;
+				planner_hook = save_planner;
+				ExecutorStart_hook = save_start;
+				ExecutorRun_hook = save_run;
+				ExecutorFinish_hook = save_finish;
+				ExecutorEnd_hook = save_end;
 				if (edata->sqlerrcode == ERRCODE_QUERY_CANCELED)
 					ReThrowError(edata);
 				stats.checker_error++;
 				report("checker-error", p, NULL, NULL, edata->message);
 			}
 			PG_END_TRY();
+			planner_hook = save_planner;
+			ExecutorStart_hook = save_start;
+			ExecutorRun_hook = save_run;
+			ExecutorFinish_hook = save_finish;
+			ExecutorEnd_hook = save_end;
 			in_check = false;
 			MemoryContextDelete(cxt);
 		}
