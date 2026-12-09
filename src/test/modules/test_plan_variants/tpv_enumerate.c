@@ -6,7 +6,8 @@
  * We plan the query once without advice while hooks record every choice
  * the planner considers: the base relations and their possible scans, and
  * every way of splitting each join relation into an outer and an inner
- * side. Single-choice advice probes then drop the choices pg_plan_advice
+ * side, and each GROUP BY with the places a partial aggregate could go
+ * below it. Single-choice advice probes then drop the choices pg_plan_advice
  * cannot enforce. The remaining choices combine into candidate advice
  * strings, and each candidate is planned. A candidate whose feedback is
  * clean yields a variant, named by the advice pg_plan_advice generates from
@@ -71,11 +72,25 @@ typedef struct tpv_inner
 	List	   *methods;		/* advice tags, const char * */
 } tpv_inner;
 
-/* A two-way choice between two advice items, e.g. semijoin uniqueness. */
-typedef struct tpv_binary
+/*
+ * A choice among advice strings, e.g. semijoin uniqueness. Each item may
+ * hold several advice items.
+ */
+typedef struct tpv_choice
 {
-	char	   *item[2];
-} tpv_binary;
+	List	   *items;			/* char *, each probed clean */
+} tpv_choice;
+
+/*
+ * A GROUP BY over a set of relations, and the relation sets where the
+ * planner could place a partial (eager) aggregate below it.
+ */
+typedef struct tpv_grouping
+{
+	Bitmapset  *relids;
+	bool		eager_considered;
+	List	   *eager;			/* Bitmapset *, apply_agg_at sets */
+} tpv_grouping;
 
 /*
  * Everything recorded for one query level. Each subquery that is planned
@@ -89,6 +104,7 @@ typedef struct tpv_level
 	List	   *inners;			/* tpv_inner */
 	List	   *sj_unique;		/* Bitmapset *, semijoin sides made unique */
 	List	   *partitionwise;	/* Bitmapset *, two-relation joins */
+	List	   *groupings;		/* tpv_grouping */
 	List	   *problems;		/* Bitmapset *, maximal relation sets */
 } tpv_level;
 
@@ -97,7 +113,7 @@ typedef struct tpv_dim
 {
 	tpv_level  *level;
 	Bitmapset  *problem;		/* set for a join problem */
-	tpv_binary *binary;			/* set for a two-way choice */
+	tpv_choice *choice;			/* set for a choice among advice strings */
 	double		count;
 } tpv_dim;
 
@@ -126,6 +142,8 @@ typedef struct tpv_hash_entry
 	uint64		key;
 } tpv_hash_entry;
 
+static const char *const agg_strategy_tags[] = {"HASH_AGG", "GROUP_AGG"};
+
 static const char *const join_method_tags[] = {
 	"NESTED_LOOP_PLAIN",
 	"NESTED_LOOP_MATERIALIZE",
@@ -144,6 +162,7 @@ static MemoryContext recording_cxt = NULL;
 static planner_setup_hook_type prev_planner_setup = NULL;
 static set_rel_pathlist_hook_type prev_set_rel_pathlist = NULL;
 static join_path_setup_hook_type prev_join_path_setup = NULL;
+static create_upper_paths_hook_type prev_create_upper_paths = NULL;
 
 static const char *(*identifier_string_fn) (const pgpa_identifier *rid);
 static void (*identifier_by_rti_fn) (PlannerInfo *root, Index rti,
@@ -157,6 +176,10 @@ static void tpv_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel,
 static void tpv_join_path_setup(PlannerInfo *root, RelOptInfo *joinrel,
 								RelOptInfo *outerrel, RelOptInfo *innerrel,
 								JoinType jointype, JoinPathExtraData *extra);
+static void tpv_create_upper_paths(PlannerInfo *root,
+								   UpperRelationKind stage,
+								   RelOptInfo *input_rel,
+								   RelOptInfo *output_rel, void *extra);
 
 /*
  * Load pg_plan_advice and install the recording hooks.
@@ -177,6 +200,8 @@ tpv_enumerate_init(void)
 	set_rel_pathlist_hook = tpv_set_rel_pathlist;
 	prev_join_path_setup = join_path_setup_hook;
 	join_path_setup_hook = tpv_join_path_setup;
+	prev_create_upper_paths = create_upper_paths_hook;
+	create_upper_paths_hook = tpv_create_upper_paths;
 }
 
 /*
@@ -314,8 +339,8 @@ tpv_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Index rti,
 
 		/*
 		 * Only plain tables are scanned in more than one way. A table with
-		 * inheritance children is scanned through its children, and those
-		 * are left to the planner.
+		 * inheritance children is scanned through its children, and those are
+		 * left to the planner.
 		 */
 		if (rte->rtekind == RTE_RELATION && !rte->inh && !IS_DUMMY_REL(rel))
 		{
@@ -412,6 +437,63 @@ tpv_join_path_setup(PlannerInfo *root, RelOptInfo *joinrel,
 		bms_num_members(relids) == 2)
 		level->partitionwise = add_relids_once(level->partitionwise, relids);
 
+	MemoryContextSwitchTo(oldcxt);
+}
+
+/*
+ * Record a GROUP BY: the relations it groups and, when eager aggregation
+ * was considered, every place the planner built a partial aggregate below
+ * it. A partial aggregate is named by the relations it sits on, which a
+ * grouped relation records as apply_agg_at; grouped relations of larger
+ * joins carry the apply_agg_at of the partial aggregate they contain.
+ *
+ * DISTINCT is left out: a sorted DISTINCT is a Unique node, which advice
+ * doesn't name.
+ */
+static void
+tpv_create_upper_paths(PlannerInfo *root, UpperRelationKind stage,
+					   RelOptInfo *input_rel, RelOptInfo *output_rel,
+					   void *extra)
+{
+	MemoryContext oldcxt;
+	tpv_level  *level;
+	tpv_grouping *g;
+	List	   *rels = NIL;
+
+	if (prev_create_upper_paths)
+		(*prev_create_upper_paths) (root, stage, input_rel, output_rel,
+									extra);
+
+	if (!recording_this(root) || stage != UPPERREL_GROUP_AGG ||
+		(root->parse->groupClause == NIL &&
+		 root->parse->groupingSets == NIL))
+		return;
+
+	oldcxt = MemoryContextSwitchTo(recording_cxt);
+	level = get_level(&recording_levels, root->plan_name);
+	g = palloc0_object(tpv_grouping);
+	g->relids = base_relids(root, input_rel->relids);
+	g->eager_considered = root->agg_clause_list != NIL &&
+		root->group_expr_list != NIL;
+
+	for (int i = 1; i < root->simple_rel_array_size; i++)
+	{
+		if (root->simple_rel_array[i] != NULL)
+			rels = lappend(rels, root->simple_rel_array[i]);
+	}
+	rels = list_concat(rels, root->join_rel_list);
+	foreach_node(RelOptInfo, rel, rels)
+	{
+		RelOptInfo *grouped = rel->grouped_rel;
+
+		if (grouped == NULL || grouped->agg_info == NULL ||
+			IS_DUMMY_REL(grouped) || grouped->pathlist == NIL)
+			continue;
+		g->eager = add_relids_once(g->eager,
+								   base_relids(root,
+											   grouped->agg_info->apply_agg_at));
+	}
+	level->groupings = lappend(level->groupings, g);
 	MemoryContextSwitchTo(oldcxt);
 }
 
@@ -626,12 +708,29 @@ relids_known(tpv_level *level, Bitmapset *relids)
 }
 
 /*
+ * Keep the items that probe clean, and the choice if two or more remain.
+ */
+static void
+add_choice(tpv_ctx *ctx, List **choices, List *items)
+{
+	tpv_choice *c = palloc0_object(tpv_choice);
+
+	foreach_ptr(char, item, items)
+	{
+		if (probe(ctx, item))
+			c->items = lappend(c->items, item);
+	}
+	if (list_length(c->items) >= 2)
+		*choices = lappend(*choices, c);
+}
+
+/*
  * Drop the choices advice cannot force. A join method probed with only
  * the inner side named fails only when no outer side allows it, so this
  * keeps every method that some join tree can use.
  */
 static void
-probe_level(tpv_ctx *ctx, tpv_level *level, List **binaries)
+probe_level(tpv_ctx *ctx, tpv_level *level, List **choices)
 {
 	foreach_ptr(tpv_leaf, leaf, level->leaves)
 	{
@@ -667,37 +766,78 @@ probe_level(tpv_ctx *ctx, tpv_level *level, List **binaries)
 		}
 	}
 
-	/* A two-way choice counts only if both ways can be forced. */
+	/*
+	 * A semijoin side made unique is deduplicated by hashing or by sorting;
+	 * fall back to uniqueness alone if neither can be forced.
+	 */
 	foreach_node(Bitmapset, relids, level->sj_unique)
 	{
-		tpv_binary *b;
 		char	   *target;
+		List	   *items;
 
 		if (!relids_known(level, relids))
 			continue;
 		target = relids_target(level, relids);
-		b = palloc0_object(tpv_binary);
-		b->item[0] = psprintf("SEMIJOIN_UNIQUE(%s)", target);
-		b->item[1] = psprintf("SEMIJOIN_NON_UNIQUE(%s)", target);
-		if (probe(ctx, b->item[0]) && probe(ctx, b->item[1]))
-			*binaries = lappend(*binaries, b);
+		items = list_make1(psprintf("SEMIJOIN_NON_UNIQUE(%s)", target));
+		for (int i = 0; i < lengthof(agg_strategy_tags); i++)
+		{
+			char	   *item = psprintf("SEMIJOIN_UNIQUE(%s) %s(%s)",
+										target, agg_strategy_tags[i], target);
+
+			if (probe(ctx, item))
+				items = lappend(items, item);
+		}
+		if (list_length(items) == 1)
+			items = lappend(items, psprintf("SEMIJOIN_UNIQUE(%s)", target));
+		add_choice(ctx, choices, items);
 	}
 	foreach_node(Bitmapset, relids, level->partitionwise)
 	{
-		tpv_binary *b;
 		int			a = bms_next_member(relids, -1);
 		int			c = bms_next_member(relids, a);
 
 		if (!relids_known(level, relids))
 			continue;
-		b = palloc0_object(tpv_binary);
-		b->item[0] = psprintf("PARTITIONWISE(%s)",
-							  relids_target(level, relids));
-		b->item[1] = psprintf("PARTITIONWISE(%s %s)",
-							  find_leaf(level, a)->ident,
-							  find_leaf(level, c)->ident);
-		if (probe(ctx, b->item[0]) && probe(ctx, b->item[1]))
-			*binaries = lappend(*binaries, b);
+		add_choice(ctx, choices,
+				   list_make2(psprintf("PARTITIONWISE(%s)",
+									   relids_target(level, relids)),
+							  psprintf("PARTITIONWISE(%s %s)",
+									   find_leaf(level, a)->ident,
+									   find_leaf(level, c)->ident)));
+	}
+
+	/*
+	 * A GROUP BY hashes or sorts. Where eager aggregation was considered, the
+	 * partial aggregate goes at one of the places the planner built one, or
+	 * nowhere.
+	 */
+	foreach_ptr(tpv_grouping, g, level->groupings)
+	{
+		char	   *target;
+		List	   *eager;
+
+		if (!relids_known(level, g->relids))
+			continue;
+		target = relids_target(level, g->relids);
+		add_choice(ctx, choices,
+				   list_make2(psprintf("HASH_AGG(%s)", target),
+							  psprintf("GROUP_AGG(%s)", target)));
+		if (!g->eager_considered || g->eager == NIL)
+			continue;
+
+		/* NO_EAGER_AGG takes a list of relations, never a join target. */
+		if (bms_membership(g->relids) == BMS_SINGLETON)
+			eager = list_make1(psprintf("NO_EAGER_AGG(%s)", target));
+		else
+			eager = list_make1(psprintf("NO_EAGER_AGG%s", target));
+		foreach_node(Bitmapset, at, g->eager)
+		{
+			/* A partial aggregate over all of them isn't eager. */
+			if (relids_known(level, at) && !bms_equal(at, g->relids))
+				eager = lappend(eager, psprintf("EAGER_AGG(%s)",
+												relids_target(level, at)));
+		}
+		add_choice(ctx, choices, eager);
 	}
 }
 
@@ -865,11 +1005,12 @@ decode_dim(tpv_ctx *ctx, tpv_dim *dim, double k, StringInfo advice)
 	StringInfoData order;
 	StringInfoData items;
 
-	if (dim->binary != NULL)
+	if (dim->choice != NULL)
 	{
-		int			i = (int) choose(ctx, &k, 2);
+		int			i = (int) choose(ctx, &k, list_length(dim->choice->items));
 
-		appendStringInfo(advice, " %s", dim->binary->item[i]);
+		appendStringInfo(advice, " %s",
+						 (char *) list_nth(dim->choice->items, i));
 		return;
 	}
 
@@ -937,7 +1078,7 @@ tpv_enumerate(Query *query, const char *query_string, int cursor_options,
 	tpv_result *result = palloc0_object(tpv_result);
 	tpv_outcome out;
 	List	   *levels;
-	List	   *binaries = NIL;
+	List	   *choices = NIL;
 	List	   *dims = NIL;
 	HTAB	   *seen_candidates = make_seen("tpv candidates");
 	HTAB	   *seen_variants = make_seen("tpv variants");
@@ -981,7 +1122,7 @@ tpv_enumerate(Query *query, const char *query_string, int cursor_options,
 
 	foreach_ptr(tpv_level, level, levels)
 	{
-		probe_level(&ctx, level, &binaries);
+		probe_level(&ctx, level, &choices);
 		find_problems(level);
 		foreach_node(Bitmapset, problem, level->problems)
 		{
@@ -996,14 +1137,14 @@ tpv_enumerate(Query *query, const char *query_string, int cursor_options,
 			total *= dim->count;
 		}
 	}
-	foreach_ptr(tpv_binary, b, binaries)
+	foreach_ptr(tpv_choice, c, choices)
 	{
 		tpv_dim    *dim = palloc0_object(tpv_dim);
 
-		dim->binary = b;
-		dim->count = 2;
+		dim->choice = c;
+		dim->count = list_length(c->items);
 		dims = lappend(dims, dim);
-		total *= 2;
+		total *= dim->count;
 	}
 	result->space_size = total;
 
