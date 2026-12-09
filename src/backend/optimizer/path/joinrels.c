@@ -1002,10 +1002,14 @@ make_grouped_join_rel(PlannerInfo *root, RelOptInfo *rel1,
 
 		/*
 		 * If grouped paths for the given join relation are not considered
-		 * useful, and no grouped paths can be built by joining grouped input
-		 * relations, skip building the grouped join relation.
+		 * useful, or partial aggregation may not be placed on top of it, and
+		 * no grouped paths can be built by joining grouped input relations,
+		 * skip building the grouped join relation.  A child join follows its
+		 * parent.
 		 */
-		if (!agg_info->agg_useful &&
+		if ((!agg_info->agg_useful ||
+			 ((IS_OTHER_REL(joinrel) ? joinrel->top_parent : joinrel)->pgs_mask &
+			  PGS_CONSIDER_EAGER_AGG) == 0) &&
 			(rel1_empty == rel2_empty))
 			return;
 

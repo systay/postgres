@@ -3268,6 +3268,9 @@ create_groupingsets_path(PlannerInfo *root,
 			Path		sort_path;	/* dummy for result of cost_sort */
 			Path		agg_path;	/* dummy for result of cost_agg */
 
+			/* cost_agg checks the rel's pgs_mask */
+			agg_path.parent = rel;
+
 			if (rollup->is_hashed || is_first_sort)
 			{
 				/*
