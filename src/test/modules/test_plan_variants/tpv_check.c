@@ -123,6 +123,7 @@ static ExecutorRun_hook_type prev_ExecutorRun = NULL;
 static ExecutorFinish_hook_type prev_ExecutorFinish = NULL;
 
 static int	nesting_level = 0;
+static int	planner_depth = 0;
 static bool in_check = false;
 static tpv_pending *pending = NULL;
 static int	next_serial = 0;
@@ -674,17 +675,24 @@ tpv_planner(Query *parse, const char *query_string, int cursorOptions,
 	PlannedStmt *result;
 
 	/*
+	 * Planning can run SQL functions, for example to fold a constant
+	 * expression, and planning their bodies calls this hook again before the
+	 * outer call returns. Only the outermost call is a top-level query.
+	 */
+	bool		top = !in_check && nesting_level == 0 && planner_depth == 0;
+
+	/*
 	 * Forget the last saved query on every top-level planning call: only the
 	 * most recent plan can be the one about to run.
 	 */
-	if (!in_check && nesting_level == 0)
+	if (top)
 	{
 		pending = NULL;
 		if (pending_cxt != NULL)
 			MemoryContextReset(pending_cxt);
 	}
 
-	if (tpv_check_enabled && !in_check && nesting_level == 0 && es == NULL &&
+	if (tpv_check_enabled && top && es == NULL &&
 		parse->commandType == CMD_SELECT && parse->utilityStmt == NULL &&
 		query_string != NULL)
 	{
@@ -705,12 +713,21 @@ tpv_planner(Query *parse, const char *query_string, int cursorOptions,
 		MemoryContextSwitchTo(oldcxt);
 	}
 
-	if (prev_planner)
-		result = (*prev_planner) (parse, query_string, cursorOptions,
-								  boundParams, es);
-	else
-		result = standard_planner(parse, query_string, cursorOptions,
-								  boundParams, es);
+	planner_depth++;
+	PG_TRY();
+	{
+		if (prev_planner)
+			result = (*prev_planner) (parse, query_string, cursorOptions,
+									  boundParams, es);
+		else
+			result = standard_planner(parse, query_string, cursorOptions,
+									  boundParams, es);
+	}
+	PG_FINALLY();
+	{
+		planner_depth--;
+	}
+	PG_END_TRY();
 
 	/*
 	 * Tag the plan rather than remembering its address: with
