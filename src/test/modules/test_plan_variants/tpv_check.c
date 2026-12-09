@@ -1,0 +1,820 @@
+/*-------------------------------------------------------------------------
+ *
+ * tpv_check.c
+ *	  run every top-level SELECT under all its plan variants and compare
+ *
+ * With test_plan_variants.check on, each eligible top-level SELECT is
+ * checked just before it executes: we enumerate its plan variants, run
+ * each one into a receiver that hashes the result, and compare. Findings
+ * go to the server log only, so the client sees exactly what it would
+ * without this module, and the regression suite's expected output still
+ * matches.
+ *
+ * Copyright (c) 2026, PostgreSQL Global Development Group
+ *
+ *	  src/test/modules/test_plan_variants/tpv_check.c
+ *
+ *-------------------------------------------------------------------------
+ */
+#include "postgres.h"
+
+#include <limits.h>
+#include <math.h>
+
+#include "access/xact.h"
+#include "catalog/pg_type_d.h"
+#include "common/hashfn.h"
+#include "executor/executor.h"
+#include "miscadmin.h"
+#include "nodes/nodeFuncs.h"
+#include "optimizer/optimizer.h"
+#include "optimizer/planner.h"
+#include "storage/ipc.h"
+#include "storage/latch.h"
+#include "tcop/dest.h"
+#include "test_plan_variants.h"
+#include "utils/guc.h"
+#include "utils/lsyscache.h"
+#include "utils/memutils.h"
+#include "utils/resowner.h"
+#include "utils/snapmgr.h"
+#include "utils/timeout.h"
+
+/* Why a query was not checked. */
+typedef enum tpv_skip
+{
+	TPV_SKIP_NONE = 0,
+	TPV_SKIP_VOLATILE,			/* volatile functions anywhere */
+	TPV_SKIP_ROW_MARKS,			/* FOR UPDATE / FOR SHARE */
+	TPV_SKIP_WRITES,			/* data-modifying CTE */
+	TPV_SKIP_TABLESAMPLE,		/* TABLESAMPLE without REPEATABLE */
+	TPV_SKIP_NESTED_LIMIT,		/* LIMIT or DISTINCT ON below the top */
+	TPV_SKIP_WINDOW,			/* window functions: order often partial */
+	TPV_SKIP_ORDERED_AGG,		/* array_agg and friends without ORDER BY */
+	TPV_NUM_SKIPS
+} tpv_skip;
+
+static const char *const skip_names[] = {
+	"none", "volatile", "row_marks", "writes", "tablesample",
+	"nested_limit", "window", "ordered_agg",
+};
+
+/* The query saved at planning time, waiting for its execution. */
+typedef struct tpv_pending
+{
+	PlannedStmt *pstmt;
+	Query	   *query;
+	char	   *query_string;
+	int			cursor_options;
+	ParamListInfo params;
+	tpv_skip	skip;
+	bool		count_only;		/* LIMIT without a total order */
+} tpv_pending;
+
+/* The order-independent fingerprint of a result. */
+typedef struct tpv_hashes
+{
+	uint64		count;
+	uint64		exact;
+	uint64		rounded;		/* float columns rounded */
+} tpv_hashes;
+
+typedef struct tpv_receiver
+{
+	DestReceiver pub;
+	MemoryContext rowcxt;
+	int			natts;
+	FmgrInfo   *outfuncs;
+	Oid		   *types;
+	tpv_hashes	h;
+} tpv_receiver;
+
+typedef struct tpv_stats
+{
+	int64		seen;
+	int64		skipped[TPV_NUM_SKIPS];
+	int64		trivial;
+	int64		checked;
+	int64		count_only;
+	int64		variants_executed;
+	int64		mismatch;
+	int64		float_only;
+	int64		error_divergence;
+	int64		timeout;
+	int64		roundtrip;
+	int64		planning_error;
+	int64		baseline_failed;
+	int64		checker_error;
+} tpv_stats;
+
+static bool tpv_check_enabled = false;
+static int	tpv_max_candidates = 50;
+static int	tpv_seed = 0;
+static int	tpv_variant_timeout = 0;
+
+static planner_hook_type prev_planner = NULL;
+static ExecutorStart_hook_type prev_ExecutorStart = NULL;
+static ExecutorRun_hook_type prev_ExecutorRun = NULL;
+static ExecutorFinish_hook_type prev_ExecutorFinish = NULL;
+
+static int	nesting_level = 0;
+static bool in_check = false;
+static tpv_pending *pending = NULL;
+static MemoryContext pending_cxt = NULL;
+static tpv_stats stats;
+static bool exit_callback_registered = false;
+
+static TimeoutId timeout_id;
+static bool timeout_registered = false;
+static volatile sig_atomic_t timed_out = false;
+
+static const char *const ordered_aggs[] = {
+	"array_agg", "string_agg", "json_agg", "jsonb_agg", "json_agg_strict",
+	"jsonb_agg_strict", "json_object_agg", "jsonb_object_agg",
+	"json_object_agg_strict", "jsonb_object_agg_strict",
+	"json_object_agg_unique", "jsonb_object_agg_unique",
+	"json_object_agg_unique_strict", "jsonb_object_agg_unique_strict",
+	"xmlagg",
+};
+
+typedef struct scan_state
+{
+	int			depth;
+	tpv_skip	skip;
+} scan_state;
+
+static bool
+scan_walker(Node *node, scan_state *st)
+{
+	if (node == NULL)
+		return false;
+
+	if (IsA(node, Query))
+	{
+		Query	   *q = (Query *) node;
+		bool		result;
+
+		if (q->rowMarks != NIL)
+			st->skip = TPV_SKIP_ROW_MARKS;
+		else if (q->hasModifyingCTE || q->commandType != CMD_SELECT)
+			st->skip = TPV_SKIP_WRITES;
+		else if (q->hasWindowFuncs)
+			st->skip = TPV_SKIP_WINDOW;
+		else if (st->depth > 0 &&
+				 (q->limitCount != NULL || q->limitOffset != NULL ||
+				  q->hasDistinctOn))
+			st->skip = TPV_SKIP_NESTED_LIMIT;
+		if (st->skip != TPV_SKIP_NONE)
+			return true;
+
+		st->depth++;
+		result = query_tree_walker(q, scan_walker, st,
+								   QTW_EXAMINE_RTES_BEFORE);
+		st->depth--;
+		return result;
+	}
+
+	if (IsA(node, RangeTblEntry))
+	{
+		RangeTblEntry *rte = (RangeTblEntry *) node;
+
+		if (rte->tablesample != NULL && rte->tablesample->repeatable == NULL)
+		{
+			st->skip = TPV_SKIP_TABLESAMPLE;
+			return true;
+		}
+		return false;
+	}
+
+	/* These aggregates return their input order, which plans may change. */
+	if (IsA(node, Aggref) && ((Aggref *) node)->aggorder == NIL)
+	{
+		char	   *name = get_func_name(((Aggref *) node)->aggfnoid);
+
+		for (int i = 0; name != NULL && i < lengthof(ordered_aggs); i++)
+		{
+			if (strcmp(name, ordered_aggs[i]) == 0)
+			{
+				st->skip = TPV_SKIP_ORDERED_AGG;
+				return true;
+			}
+		}
+	}
+
+	return expression_tree_walker(node, scan_walker, st);
+}
+
+/*
+ * Rows tied under ORDER BY are identical when every output column is
+ * sorted on, so the rows LIMIT keeps do not depend on the plan.
+ */
+static bool
+fully_ordered(Query *q)
+{
+	foreach_node(TargetEntry, tle, q->targetList)
+	{
+		bool		found = false;
+
+		if (tle->resjunk)
+			continue;
+		foreach_node(SortGroupClause, sgc, q->sortClause)
+		{
+			if (tle->ressortgroupref != 0 &&
+				sgc->tleSortGroupRef == tle->ressortgroupref)
+				found = true;
+		}
+		if (!found)
+			return false;
+	}
+	return true;
+}
+
+static tpv_skip
+classify(Query *q, bool *count_only)
+{
+	scan_state	st = {0};
+
+	if (contain_volatile_functions((Node *) q))
+		return TPV_SKIP_VOLATILE;
+	scan_walker((Node *) q, &st);
+	*count_only = (q->limitCount != NULL || q->limitOffset != NULL ||
+				   q->hasDistinctOn) && !fully_ordered(q);
+	return st.skip;
+}
+
+static void
+tpv_receiver_startup(DestReceiver *self, int operation, TupleDesc typeinfo)
+{
+	tpv_receiver *r = (tpv_receiver *) self;
+
+	r->natts = typeinfo->natts;
+	r->outfuncs = palloc_array(FmgrInfo, r->natts);
+	r->types = palloc_array(Oid, r->natts);
+	for (int i = 0; i < r->natts; i++)
+	{
+		Form_pg_attribute attr = TupleDescAttr(typeinfo, i);
+		Oid			outfunc;
+		bool		isvarlena;
+
+		r->types[i] = attr->atttypid;
+		getTypeOutputInfo(attr->atttypid, &outfunc, &isvarlena);
+		fmgr_info(outfunc, &r->outfuncs[i]);
+	}
+}
+
+/*
+ * Hash each row as text, length-prefixed per column, and add the row
+ * hashes: the sum does not depend on row order.
+ */
+static bool
+tpv_receiver_receive(TupleTableSlot *slot, DestReceiver *self)
+{
+	tpv_receiver *r = (tpv_receiver *) self;
+	MemoryContext oldcxt = MemoryContextSwitchTo(r->rowcxt);
+	StringInfoData exact;
+	StringInfoData rounded;
+
+	slot_getallattrs(slot);
+	initStringInfo(&exact);
+	initStringInfo(&rounded);
+	for (int i = 0; i < r->natts; i++)
+	{
+		char	   *s;
+		char	   *rs;
+
+		if (slot->tts_isnull[i])
+		{
+			appendStringInfoString(&exact, "N;");
+			appendStringInfoString(&rounded, "N;");
+			continue;
+		}
+		s = OutputFunctionCall(&r->outfuncs[i], slot->tts_values[i]);
+		rs = s;
+		if (r->types[i] == FLOAT8OID || r->types[i] == FLOAT4OID)
+		{
+			double		d = r->types[i] == FLOAT8OID ?
+				DatumGetFloat8(slot->tts_values[i]) :
+				DatumGetFloat4(slot->tts_values[i]);
+
+			if (isfinite(d))
+				rs = psprintf("%.12g", d);
+		}
+		appendStringInfo(&exact, "%zu:%s;", strlen(s), s);
+		appendStringInfo(&rounded, "%zu:%s;", strlen(rs), rs);
+	}
+	r->h.count++;
+	r->h.exact += hash_bytes_extended((unsigned char *) exact.data,
+									  exact.len, 0);
+	r->h.rounded += hash_bytes_extended((unsigned char *) rounded.data,
+										rounded.len, 0);
+	MemoryContextSwitchTo(oldcxt);
+	MemoryContextReset(r->rowcxt);
+	return true;
+}
+
+static void
+tpv_receiver_shutdown(DestReceiver *self)
+{
+}
+
+static void
+tpv_receiver_destroy(DestReceiver *self)
+{
+}
+
+static tpv_receiver *
+make_receiver(void)
+{
+	tpv_receiver *r = palloc0_object(tpv_receiver);
+
+	r->pub.receiveSlot = tpv_receiver_receive;
+	r->pub.rStartup = tpv_receiver_startup;
+	r->pub.rShutdown = tpv_receiver_shutdown;
+	r->pub.rDestroy = tpv_receiver_destroy;
+	r->pub.mydest = DestNone;
+	r->rowcxt = AllocSetContextCreate(CurrentMemoryContext, "tpv row",
+									  ALLOCSET_SMALL_SIZES);
+	return r;
+}
+
+static void
+timeout_handler(void)
+{
+	timed_out = true;
+	InterruptPending = true;
+	QueryCancelPending = true;
+	SetLatch(MyLatch);
+}
+
+/*
+ * A cancel that our timer requested after the variant had already finished
+ * must not reach the client's statement.
+ */
+static void
+stop_timer(void)
+{
+	if (tpv_variant_timeout <= 0)
+		return;
+	disable_timeout(timeout_id, false);
+	if (timed_out)
+	{
+		timed_out = false;
+		QueryCancelPending = false;
+	}
+}
+
+typedef enum tpv_run_result
+{
+	TPV_RUN_OK,
+	TPV_RUN_ERROR,
+	TPV_RUN_TIMEOUT,
+} tpv_run_result;
+
+/*
+ * Plan the query under the given advice and run it into a hashing
+ * receiver, inside a subtransaction so errors and timeouts stay here.
+ */
+static tpv_run_result
+run_variant(tpv_pending *p, const char *advice, ParamListInfo params,
+			Snapshot snapshot, tpv_hashes *out, char **error)
+{
+	MemoryContext oldcxt = CurrentMemoryContext;
+	ResourceOwner oldowner = CurrentResourceOwner;
+	tpv_run_result result = TPV_RUN_OK;
+
+	BeginInternalSubTransaction(NULL);
+	MemoryContextSwitchTo(oldcxt);
+
+	PG_TRY();
+	{
+		PlannedStmt *pstmt;
+		tpv_receiver *r;
+		QueryDesc  *qd;
+		int			nestlevel = NewGUCNestLevel();
+
+		/*
+		 * Running a variant must not change what the regression suite
+		 * compares: no notices to the client, no scan counts in pg_stat.
+		 */
+		set_config_option("client_min_messages", "error",
+						  PGC_SUSET, PGC_S_SESSION, GUC_ACTION_SAVE, true, 0,
+						  false);
+		set_config_option("track_counts", "off",
+						  PGC_SUSET, PGC_S_SESSION, GUC_ACTION_SAVE, true, 0,
+						  false);
+
+		pstmt = tpv_plan_with_advice(p->query, p->query_string,
+									 p->cursor_options, p->params, advice);
+		r = make_receiver();
+		qd = CreateQueryDesc(pstmt, p->query_string, snapshot,
+							 InvalidSnapshot, (DestReceiver *) r, params,
+							 NULL, 0);
+		timed_out = false;
+		if (tpv_variant_timeout > 0)
+			enable_timeout_after(timeout_id, tpv_variant_timeout);
+		ExecutorStart(qd, 0);
+		ExecutorRun(qd, ForwardScanDirection, 0);
+		ExecutorFinish(qd);
+		ExecutorEnd(qd);
+		stop_timer();
+		FreeQueryDesc(qd);
+		AtEOXact_GUC(false, nestlevel);
+		*out = r->h;
+		stats.variants_executed++;
+
+		ReleaseCurrentSubTransaction();
+		MemoryContextSwitchTo(oldcxt);
+		CurrentResourceOwner = oldowner;
+	}
+	PG_CATCH();
+	{
+		ErrorData  *edata;
+		bool		ours;
+
+		ours = timed_out;
+		stop_timer();
+		MemoryContextSwitchTo(oldcxt);
+		edata = CopyErrorData();
+		FlushErrorState();
+		RollbackAndReleaseCurrentSubTransaction();
+		MemoryContextSwitchTo(oldcxt);
+		CurrentResourceOwner = oldowner;
+
+		if (edata->sqlerrcode == ERRCODE_QUERY_CANCELED && !ours)
+			ReThrowError(edata);
+		if (edata->sqlerrcode == ERRCODE_QUERY_CANCELED)
+			result = TPV_RUN_TIMEOUT;
+		else
+		{
+			result = TPV_RUN_ERROR;
+			*error = edata->message;
+		}
+	}
+	PG_END_TRY();
+
+	return result;
+}
+
+static void
+report(const char *category, tpv_pending *p, const char *baseline,
+	   const char *variant, const char *detail)
+{
+	ereport(LOG_SERVER_ONLY,
+			(errmsg("plan_variants: %s", category),
+			 errdetail_internal("test: %s\nquery: %s\nbaseline advice: %s\nvariant advice: %s\n%s",
+								application_name ? application_name : "",
+								p->query_string,
+								baseline ? baseline : "",
+								variant ? variant : "",
+								detail ? detail : ""),
+			 errhidestmt(true)));
+}
+
+static char *
+describe(tpv_hashes *h)
+{
+	return psprintf("rows %" PRIu64 ", exact %016" PRIx64 ", rounded %016" PRIx64,
+					h->count, h->exact, h->rounded);
+}
+
+static void
+check_query(tpv_pending *p, ParamListInfo params, Snapshot snapshot)
+{
+	tpv_result *result;
+	tpv_variant *baseline;
+	tpv_hashes	base;
+	char	   *error = NULL;
+	uint64		seed;
+	ListCell   *lc;
+
+	seed = (uint64) tpv_seed ^
+		hash_bytes_extended((unsigned char *) p->query_string,
+							strlen(p->query_string), 0);
+	result = tpv_enumerate(p->query, p->query_string, p->cursor_options,
+						   p->params, tpv_max_candidates, seed);
+
+	if (result->planning_errors > 0)
+	{
+		stats.planning_error++;
+		report("planning-error", p, NULL, NULL,
+			   psprintf("%d candidates failed to plan; first: %s",
+						result->planning_errors, result->first_error));
+	}
+	foreach_ptr(tpv_variant, v, result->variants)
+	{
+		if (!v->roundtrip_ok)
+		{
+			stats.roundtrip++;
+			report("roundtrip", p, NULL, v->advice, NULL);
+		}
+	}
+
+	if (list_length(result->variants) < 2)
+	{
+		stats.trivial++;
+		return;
+	}
+
+	stats.checked++;
+	if (p->count_only)
+		stats.count_only++;
+
+	/* The plan chosen without advice is the reference. */
+	baseline = linitial(result->variants);
+	if (run_variant(p, baseline->advice, params, snapshot, &base,
+					&error) != TPV_RUN_OK)
+	{
+		stats.baseline_failed++;
+		return;
+	}
+
+	for_each_from(lc, result->variants, 1)
+	{
+		tpv_variant *v = lfirst(lc);
+		tpv_hashes	h;
+
+		switch (run_variant(p, v->advice, params, snapshot, &h, &error))
+		{
+			case TPV_RUN_TIMEOUT:
+				stats.timeout++;
+				report("timeout", p, baseline->advice, v->advice, NULL);
+				continue;
+			case TPV_RUN_ERROR:
+				stats.error_divergence++;
+				report("error-divergence", p, baseline->advice, v->advice,
+					   error);
+				continue;
+			case TPV_RUN_OK:
+				break;
+		}
+
+		if (h.count != base.count ||
+			(!p->count_only && h.rounded != base.rounded))
+		{
+			stats.mismatch++;
+			report("mismatch", p, baseline->advice, v->advice,
+				   psprintf("baseline %s\nvariant %s%s", describe(&base),
+							describe(&h),
+							p->count_only ? "\ncompared: row count" : ""));
+		}
+		else if (!p->count_only && h.exact != base.exact)
+		{
+			stats.float_only++;
+			report("float-only", p, baseline->advice, v->advice,
+				   psprintf("baseline %s\nvariant %s", describe(&base),
+							describe(&h)));
+		}
+	}
+}
+
+static void
+log_summary(int code, Datum arg)
+{
+	StringInfoData buf;
+
+	if (stats.seen == 0)
+		return;
+	initStringInfo(&buf);
+	appendStringInfo(&buf,
+					 "seen=%" PRId64 " checked=%" PRId64 " trivial=%" PRId64
+					 " count_only=%" PRId64 " variants_executed=%" PRId64
+					 " mismatch=%" PRId64 " float_only=%" PRId64
+					 " error_divergence=%" PRId64 " timeout=%" PRId64
+					 " roundtrip=%" PRId64 " planning_error=%" PRId64
+					 " baseline_failed=%" PRId64 " checker_error=%" PRId64,
+					 stats.seen, stats.checked, stats.trivial,
+					 stats.count_only, stats.variants_executed,
+					 stats.mismatch, stats.float_only,
+					 stats.error_divergence, stats.timeout, stats.roundtrip,
+					 stats.planning_error, stats.baseline_failed,
+					 stats.checker_error);
+	for (int i = 1; i < TPV_NUM_SKIPS; i++)
+		appendStringInfo(&buf, " skip_%s=%" PRId64,
+						 skip_names[i], stats.skipped[i]);
+	ereport(LOG_SERVER_ONLY,
+			(errmsg("plan_variants: summary %s", buf.data),
+			 errhidestmt(true)));
+}
+
+/*
+ * Save each top-level SELECT before planning, because the planner
+ * modifies its input and the checker needs to plan it again.
+ */
+static PlannedStmt *
+tpv_planner(Query *parse, const char *query_string, int cursorOptions,
+			ParamListInfo boundParams, ExplainState *es)
+{
+	tpv_pending *p = NULL;
+	PlannedStmt *result;
+
+	/*
+	 * Forget the last saved query on every top-level planning call: its plan
+	 * may be gone, and a new plan could reuse its address.
+	 */
+	if (!in_check && nesting_level == 0)
+	{
+		pending = NULL;
+		if (pending_cxt != NULL)
+			MemoryContextReset(pending_cxt);
+	}
+
+	if (tpv_check_enabled && !in_check && nesting_level == 0 && es == NULL &&
+		parse->commandType == CMD_SELECT && parse->utilityStmt == NULL &&
+		query_string != NULL)
+	{
+		MemoryContext oldcxt;
+
+		if (pending_cxt == NULL)
+			pending_cxt = AllocSetContextCreate(TopMemoryContext,
+												"tpv pending",
+												ALLOCSET_DEFAULT_SIZES);
+
+		oldcxt = MemoryContextSwitchTo(pending_cxt);
+		p = palloc0_object(tpv_pending);
+		p->query = copyObject(parse);
+		p->query_string = pstrdup(query_string);
+		p->cursor_options = cursorOptions;
+		p->params = boundParams ? copyParamList(boundParams) : NULL;
+		p->skip = classify(p->query, &p->count_only);
+		MemoryContextSwitchTo(oldcxt);
+	}
+
+	if (prev_planner)
+		result = (*prev_planner) (parse, query_string, cursorOptions,
+								  boundParams, es);
+	else
+		result = standard_planner(parse, query_string, cursorOptions,
+								  boundParams, es);
+
+	if (p != NULL)
+	{
+		p->pstmt = result;
+		pending = p;
+	}
+	return result;
+}
+
+static void
+tpv_ExecutorStart(QueryDesc *queryDesc, int eflags)
+{
+	if (pending != NULL && pending->pstmt == queryDesc->plannedstmt &&
+		queryDesc->sourceText != NULL && queryDesc->snapshot != NULL &&
+		strcmp(pending->query_string, queryDesc->sourceText) == 0 &&
+		!in_check && nesting_level == 0 &&
+		(eflags & EXEC_FLAG_EXPLAIN_ONLY) == 0 &&
+		queryDesc->instrument_options == 0)
+	{
+		tpv_pending *p = pending;
+
+		pending = NULL;
+		if (!exit_callback_registered)
+		{
+			before_shmem_exit(log_summary, (Datum) 0);
+			exit_callback_registered = true;
+		}
+		if (!timeout_registered)
+		{
+			timeout_id = RegisterTimeout(USER_TIMEOUT, timeout_handler);
+			timeout_registered = true;
+		}
+
+		stats.seen++;
+		if (p->skip != TPV_SKIP_NONE)
+			stats.skipped[p->skip]++;
+		else
+		{
+			MemoryContext oldcxt = CurrentMemoryContext;
+			ResourceOwner oldowner = CurrentResourceOwner;
+			MemoryContext cxt = AllocSetContextCreate(CurrentMemoryContext,
+													  "tpv check",
+													  ALLOCSET_DEFAULT_SIZES);
+
+			/*
+			 * A failure in the checker itself must not reach the client: it
+			 * would change the output the regression suite compares.
+			 */
+			in_check = true;
+			BeginInternalSubTransaction(NULL);
+			MemoryContextSwitchTo(cxt);
+			PG_TRY();
+			{
+				check_query(p, queryDesc->params, queryDesc->snapshot);
+				ReleaseCurrentSubTransaction();
+				MemoryContextSwitchTo(oldcxt);
+				CurrentResourceOwner = oldowner;
+			}
+			PG_CATCH();
+			{
+				ErrorData  *edata;
+
+				MemoryContextSwitchTo(oldcxt);
+				edata = CopyErrorData();
+				FlushErrorState();
+				RollbackAndReleaseCurrentSubTransaction();
+				MemoryContextSwitchTo(oldcxt);
+				CurrentResourceOwner = oldowner;
+				in_check = false;
+				if (edata->sqlerrcode == ERRCODE_QUERY_CANCELED)
+					ReThrowError(edata);
+				stats.checker_error++;
+				report("checker-error", p, NULL, NULL, edata->message);
+			}
+			PG_END_TRY();
+			in_check = false;
+			MemoryContextDelete(cxt);
+		}
+		MemoryContextReset(pending_cxt);
+	}
+
+	if (prev_ExecutorStart)
+		(*prev_ExecutorStart) (queryDesc, eflags);
+	else
+		standard_ExecutorStart(queryDesc, eflags);
+}
+
+/*
+ * Track executor nesting as auto_explain does, so queries run by
+ * functions inside a statement are not taken for top-level ones.
+ */
+static void
+tpv_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
+{
+	nesting_level++;
+	PG_TRY();
+	{
+		if (prev_ExecutorRun)
+			(*prev_ExecutorRun) (queryDesc, direction, count);
+		else
+			standard_ExecutorRun(queryDesc, direction, count);
+	}
+	PG_FINALLY();
+	{
+		nesting_level--;
+	}
+	PG_END_TRY();
+}
+
+static void
+tpv_ExecutorFinish(QueryDesc *queryDesc)
+{
+	nesting_level++;
+	PG_TRY();
+	{
+		if (prev_ExecutorFinish)
+			(*prev_ExecutorFinish) (queryDesc);
+		else
+			standard_ExecutorFinish(queryDesc);
+	}
+	PG_FINALLY();
+	{
+		nesting_level--;
+	}
+	PG_END_TRY();
+}
+
+void
+tpv_check_init(void)
+{
+	DefineCustomBoolVariable("test_plan_variants.check",
+							 "Run every top-level SELECT under all its plan variants.",
+							 NULL,
+							 &tpv_check_enabled,
+							 false,
+							 PGC_SUSET,
+							 0,
+							 NULL, NULL, NULL);
+	DefineCustomIntVariable("test_plan_variants.max_candidates",
+							"Candidate advice strings planned per query.",
+							NULL,
+							&tpv_max_candidates,
+							50, 1, INT_MAX,
+							PGC_SUSET,
+							0,
+							NULL, NULL, NULL);
+	DefineCustomIntVariable("test_plan_variants.seed",
+							"Seed for sampling variants of queries with many.",
+							NULL,
+							&tpv_seed,
+							0, 0, INT_MAX,
+							PGC_SUSET,
+							0,
+							NULL, NULL, NULL);
+	DefineCustomIntVariable("test_plan_variants.variant_timeout",
+							"Time limit for running one variant; 0 means none.",
+							NULL,
+							&tpv_variant_timeout,
+							0, 0, INT_MAX,
+							PGC_SUSET,
+							GUC_UNIT_MS,
+							NULL, NULL, NULL);
+	MarkGUCPrefixReserved("test_plan_variants");
+
+	prev_planner = planner_hook;
+	planner_hook = tpv_planner;
+	prev_ExecutorStart = ExecutorStart_hook;
+	ExecutorStart_hook = tpv_ExecutorStart;
+	prev_ExecutorRun = ExecutorRun_hook;
+	ExecutorRun_hook = tpv_ExecutorRun;
+	prev_ExecutorFinish = ExecutorFinish_hook;
+	ExecutorFinish_hook = tpv_ExecutorFinish;
+}

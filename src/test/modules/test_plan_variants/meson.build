@@ -2,6 +2,7 @@
 
 test_plan_variants_sources = files(
   'test_plan_variants.c',
+  'tpv_check.c',
   'tpv_enumerate.c',
 )
 
@@ -31,5 +32,11 @@ tests += {
     'sql': [
       'test_plan_variants',
     ],
+  },
+  'tap': {
+    'tests': [
+      't/001_variants_regress.pl',
+    ],
+    'test_kwargs': {'priority': 50}
   },
 }

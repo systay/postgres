@@ -52,6 +52,7 @@ typedef struct tpv_result
 } tpv_result;
 
 extern void tpv_enumerate_init(void);
+extern void tpv_check_init(void);
 extern tpv_result *tpv_enumerate(Query *query, const char *query_string,
 								 int cursor_options, ParamListInfo params,
 								 int max_candidates, uint64 seed);

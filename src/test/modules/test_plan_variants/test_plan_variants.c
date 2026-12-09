@@ -28,6 +28,7 @@ void
 _PG_init(void)
 {
 	tpv_enumerate_init();
+	tpv_check_init();
 }
 
 /*

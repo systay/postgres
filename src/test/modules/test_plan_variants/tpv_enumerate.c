@@ -461,6 +461,18 @@ plan_advised(tpv_ctx *ctx, const char *advice, tpv_outcome *out)
 						  PGC_SUSET, PGC_S_SESSION, GUC_ACTION_SAVE, true, 0,
 						  false);
 
+		/*
+		 * Planning can evaluate functions that print notices and can probe
+		 * indexes for column ranges; neither may show up in what the
+		 * regression suite compares (client output, scan counts).
+		 */
+		set_config_option("client_min_messages", "error",
+						  PGC_SUSET, PGC_S_SESSION, GUC_ACTION_SAVE, true, 0,
+						  false);
+		set_config_option("track_counts", "off",
+						  PGC_SUSET, PGC_S_SESSION, GUC_ACTION_SAVE, true, 0,
+						  false);
+
 		/* The planner scribbles on its input. */
 		pstmt = planner(copyObject(ctx->query), ctx->query_string,
 						ctx->cursor_options, ctx->params, NULL);
