@@ -2484,6 +2484,20 @@ regression_main(int argc, char *argv[],
 		fputs("log_temp_files = 128kB\n", pg_conf);
 		fputs("max_prepared_transactions = 2\n", pg_conf);
 
+		/*
+		 * test-plan-variants branch only: Meson does not pass TEMP_CONFIG to
+		 * pg_regress the way the makefiles do. Read it first, so a suite's
+		 * own --temp-config still wins. Drop before sending upstream.
+		 */
+		if (getenv("TEMP_CONFIG") != NULL)
+		{
+			_stringlist *env_conf = pg_malloc0(sizeof(_stringlist));
+
+			env_conf->str = pg_strdup(getenv("TEMP_CONFIG"));
+			env_conf->next = temp_configs;
+			temp_configs = env_conf;
+		}
+
 		for (sl = temp_configs; sl != NULL; sl = sl->next)
 		{
 			char	   *temp_config = sl->str;
