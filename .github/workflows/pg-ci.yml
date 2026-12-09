@@ -58,7 +58,7 @@ env:
   # Can be set to a non-empty value to run a limited set of tests
   # (e.g. --suite regress to only run the main regression tests).
   # plan-advice-agg branch only: see CHECK above.
-  MTEST_TARGET: --suite regress --suite pg_plan_advice --suite pg_stash_advice
+  MTEST_TARGET: --suite regress --suite pg_plan_advice --suite pg_stash_advice --suite test_plan_advice
 
   PGCTLTIMEOUT: 120  # avoids spurious failures during parallel tests
   TEMP_CONFIG: ${{ github.workspace }}/src/tools/ci/pg_ci_base.conf
