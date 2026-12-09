@@ -26,6 +26,7 @@
 #include "common/hashfn.h"
 #include "executor/executor.h"
 #include "miscadmin.h"
+#include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/planner.h"
@@ -66,7 +67,7 @@ static const char *const skip_names[] = {
 /* The query saved at planning time, waiting for its execution. */
 typedef struct tpv_pending
 {
-	PlannedStmt *pstmt;
+	int			serial;			/* tag stored in the plan's extension_state */
 	Query	   *query;
 	char	   *query_string;
 	int			cursor_options;
@@ -124,6 +125,7 @@ static ExecutorFinish_hook_type prev_ExecutorFinish = NULL;
 static int	nesting_level = 0;
 static bool in_check = false;
 static tpv_pending *pending = NULL;
+static int	next_serial = 0;
 static MemoryContext pending_cxt = NULL;
 static tpv_stats stats;
 static bool exit_callback_registered = false;
@@ -672,8 +674,8 @@ tpv_planner(Query *parse, const char *query_string, int cursorOptions,
 	PlannedStmt *result;
 
 	/*
-	 * Forget the last saved query on every top-level planning call: its plan
-	 * may be gone, and a new plan could reuse its address.
+	 * Forget the last saved query on every top-level planning call: only the
+	 * most recent plan can be the one about to run.
 	 */
 	if (!in_check && nesting_level == 0)
 	{
@@ -710,18 +712,38 @@ tpv_planner(Query *parse, const char *query_string, int cursorOptions,
 		result = standard_planner(parse, query_string, cursorOptions,
 								  boundParams, es);
 
+	/*
+	 * Tag the plan rather than remembering its address: with
+	 * debug_copy_parse_plan_trees or debug_write_read_parse_plan_trees on,
+	 * the executor gets a copy.
+	 */
 	if (p != NULL)
 	{
-		p->pstmt = result;
+		p->serial = ++next_serial;
+		result->extension_state =
+			lappend(result->extension_state,
+					makeDefElem("test_plan_variants",
+								(Node *) makeInteger(p->serial), -1));
 		pending = p;
 	}
 	return result;
 }
 
+static bool
+is_pending_plan(PlannedStmt *pstmt)
+{
+	foreach_node(DefElem, def, pstmt->extension_state)
+	{
+		if (strcmp(def->defname, "test_plan_variants") == 0)
+			return intVal(def->arg) == pending->serial;
+	}
+	return false;
+}
+
 static void
 tpv_ExecutorStart(QueryDesc *queryDesc, int eflags)
 {
-	if (pending != NULL && pending->pstmt == queryDesc->plannedstmt &&
+	if (pending != NULL && is_pending_plan(queryDesc->plannedstmt) &&
 		queryDesc->sourceText != NULL && queryDesc->snapshot != NULL &&
 		strcmp(pending->query_string, queryDesc->sourceText) == 0 &&
 		!in_check && nesting_level == 0 &&
