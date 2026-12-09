@@ -67,6 +67,13 @@ typedef struct pgpa_planner_info
 	 * cases that approach was considered, so that it doesn't have to guess.
 	 */
 	List	   *sj_unique_rels;
+
+	/*
+	 * Did the planner consider eager aggregation at this query level? If so,
+	 * advice should say where a partial aggregate may be placed, even when
+	 * the chosen plan doesn't have one.
+	 */
+	bool		eager_agg_considered;
 } pgpa_planner_info;
 
 /*

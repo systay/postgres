@@ -34,6 +34,11 @@ static Bitmapset *pgpa_process_unrolled_join(pgpa_plan_walker_context *walker,
 static pgpa_query_feature *pgpa_add_feature(pgpa_plan_walker_context *walker,
 											pgpa_qf_type type,
 											Plan *plan);
+static List *pgpa_add_agg_features(pgpa_plan_walker_context *walker,
+								   Plan *plan, bool within_join_problem,
+								   List *active_query_features);
+static void pgpa_find_no_eager_agg_scans(pgpa_plan_walker_context *walker,
+										 List *proots);
 
 static void pgpa_qf_add_rti(List *active_query_features, Index rti);
 static void pgpa_qf_add_rtis(List *active_query_features, Bitmapset *relids);
@@ -183,14 +188,41 @@ pgpa_plan_walker(pgpa_plan_walker_context *walker, PlannedStmt *pstmt,
 
 		foreach_ptr(pgpa_query_feature, qf, walker->query_features[t])
 		{
-			if (qf->relids != NULL)
+			bool		duplicate = false;
+
+			if (qf->relids == NULL)
+			{
+				Assert(t != PGPAQF_SEMIJOIN_NON_UNIQUE &&
+					   t != PGPAQF_SEMIJOIN_UNIQUE);
+				continue;
+			}
+
+			/*
+			 * A partial aggregate and the aggregate that finalizes it cover
+			 * the same relations, and often use the same strategy; one piece
+			 * of advice covers both.
+			 */
+			if (t == PGPAQF_GROUP_AGG || t == PGPAQF_HASH_AGG)
+			{
+				foreach_ptr(pgpa_query_feature, other, query_features)
+				{
+					if (bms_equal(other->relids, qf->relids))
+					{
+						duplicate = true;
+						break;
+					}
+				}
+			}
+
+			if (!duplicate)
 				query_features = lappend(query_features, qf);
-			else
-				Assert(t == PGPAQF_GATHER || t == PGPAQF_GATHER_MERGE);
 		}
 
 		walker->query_features[t] = query_features;
 	}
+
+	/* Decide which relations to name in NO_EAGER_AGG advice. */
+	pgpa_find_no_eager_agg_scans(walker, proots);
 
 	/* Classify alternative subplans. */
 	pgpa_classify_alternative_subplans(walker, proots,
@@ -382,6 +414,17 @@ pgpa_walk_recursively(pgpa_plan_walker_context *walker, Plan *plan,
 	/* Sanity check. */
 	if (within_setop && within_join_problem)
 		elog(ERROR, "set operations cannot be part of a join problem");
+
+	/*
+	 * Aggregation steps are query features too, except within set operations,
+	 * for the same reason that we don't collect RTIs there.
+	 */
+	if (!within_setop &&
+		(IsA(plan, Agg) || IsA(plan, Group) ||
+		 (IsA(plan, Unique) && within_join_problem)))
+		active_query_features =
+			pgpa_add_agg_features(walker, plan, within_join_problem,
+								  active_query_features);
 
 	/*
 	 * If we're within a join problem, the join unroller is responsible for
@@ -723,6 +766,119 @@ pgpa_add_feature(pgpa_plan_walker_context *walker,
 }
 
 /*
+ * Create the query features for an Agg or Group node, if it groups rows,
+ * or for a Unique node that makes the nullable side of a semijoin unique by
+ * sorting, and return a new list of active query features that includes
+ * them.
+ *
+ * Its strategy becomes a PGPAQF_HASH_AGG or PGPAQF_GROUP_AGG feature; a
+ * mixed-strategy Agg for grouping sets both hashes and sorts, so it becomes
+ * both.  A partial aggregate inside a join problem can only have been placed
+ * there by eager aggregation.  Any other aggregate that isn't a partial one
+ * and isn't inside a join problem is the grouping step of its query level,
+ * or a DISTINCT step above it, which covers the same relations.  A partial
+ * aggregate outside a join problem, under a Gather or an Append, is part of
+ * the same grouping step as the aggregate that finalizes it.
+ */
+static List *
+pgpa_add_agg_features(pgpa_plan_walker_context *walker, Plan *plan,
+					  bool within_join_problem, List *active_query_features)
+{
+	AggStrategy strategy;
+	AggSplit	aggsplit;
+	int			numCols;
+
+	if (IsA(plan, Group))
+	{
+		strategy = AGG_SORTED;
+		aggsplit = AGGSPLIT_SIMPLE;
+		numCols = ((Group *) plan)->numCols;
+	}
+	else if (IsA(plan, Unique))
+	{
+		strategy = AGG_SORTED;
+		aggsplit = AGGSPLIT_SIMPLE;
+		numCols = ((Unique *) plan)->numCols;
+	}
+	else
+	{
+		Agg		   *agg = (Agg *) plan;
+
+		strategy = agg->aggstrategy;
+		aggsplit = agg->aggsplit;
+		numCols = agg->numCols;
+	}
+
+	/* Aggregating without grouping neither hashes nor sorts. */
+	if (strategy == AGG_PLAIN || numCols == 0)
+		return active_query_features;
+
+	active_query_features = list_copy(active_query_features);
+	if (strategy == AGG_HASHED || strategy == AGG_MIXED)
+		active_query_features =
+			lappend(active_query_features,
+					pgpa_add_feature(walker, PGPAQF_HASH_AGG, plan));
+	if (strategy == AGG_SORTED || strategy == AGG_MIXED)
+		active_query_features =
+			lappend(active_query_features,
+					pgpa_add_feature(walker, PGPAQF_GROUP_AGG, plan));
+	if (aggsplit == AGGSPLIT_INITIAL_SERIAL && within_join_problem)
+		active_query_features =
+			lappend(active_query_features,
+					pgpa_add_feature(walker, PGPAQF_EAGER_AGG, plan));
+	else if (aggsplit != AGGSPLIT_INITIAL_SERIAL && !within_join_problem)
+		active_query_features =
+			lappend(active_query_features,
+					pgpa_add_feature(walker, PGPAQF_GROUPING, plan));
+
+	return active_query_features;
+}
+
+/*
+ * Work out which relations NO_EAGER_AGG advice should name.
+ *
+ * For the grouping step of each query level where the planner considered
+ * eager aggregation, every relation it aggregates gets NO_EAGER_AGG except
+ * those beneath a partial aggregate placed by eager aggregation, which get
+ * EAGER_AGG advice instead. Together, these say where a partial aggregate
+ * may go and where it may not.
+ */
+static void
+pgpa_find_no_eager_agg_scans(pgpa_plan_walker_context *walker, List *proots)
+{
+	Bitmapset  *eager_levels = NULL;
+
+	/* Find the RTIs of every query level that considered eager aggregation. */
+	foreach_ptr(pgpa_planner_info, proot, proots)
+	{
+		if (!proot->eager_agg_considered || !proot->has_rtoffset)
+			continue;
+		for (int rti = 1; rti <= proot->rid_array_size; rti++)
+			eager_levels = bms_add_member(eager_levels,
+										  rti + proot->rtoffset);
+	}
+
+	foreach_ptr(pgpa_query_feature, grouping,
+				walker->query_features[PGPAQF_GROUPING])
+	{
+		Bitmapset  *relids;
+
+		if (!bms_overlap(grouping->relids, eager_levels))
+			continue;
+
+		relids = bms_copy(grouping->relids);
+		foreach_ptr(pgpa_query_feature, eager,
+					walker->query_features[PGPAQF_EAGER_AGG])
+		{
+			if (bms_is_subset(eager->relids, grouping->relids))
+				relids = bms_del_members(relids, eager->relids);
+		}
+		walker->no_eager_agg_scans =
+			bms_add_members(walker->no_eager_agg_scans, relids);
+	}
+}
+
+/*
  * Add a single RTI to each active query feature.
  */
 static void
@@ -943,6 +1099,20 @@ pgpa_walker_would_advise(pgpa_plan_walker_context *walker,
 											 relids);
 		case PGPA_TAG_NO_GATHER:
 			return pgpa_walker_contains_no_gather(walker, relids);
+		case PGPA_TAG_EAGER_AGG:
+			return pgpa_walker_contains_feature(walker,
+												PGPAQF_EAGER_AGG,
+												relids);
+		case PGPA_TAG_GROUP_AGG:
+			return pgpa_walker_contains_feature(walker,
+												PGPAQF_GROUP_AGG,
+												relids);
+		case PGPA_TAG_HASH_AGG:
+			return pgpa_walker_contains_feature(walker,
+												PGPAQF_HASH_AGG,
+												relids);
+		case PGPA_TAG_NO_EAGER_AGG:
+			return bms_is_subset(relids, walker->no_eager_agg_scans);
 	}
 
 	/* should not get here */

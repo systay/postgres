@@ -2808,6 +2808,7 @@ cost_agg(Path *path, PlannerInfo *root,
 	Cost		startup_cost;
 	Cost		total_cost;
 	const AggClauseCosts dummy_aggcosts = {0};
+	uint64		pgs_mask = path->parent->pgs_mask;
 
 	/* Use all-zero per-aggregate costs if NULL is passed */
 	if (aggcosts == NULL)
@@ -2867,22 +2868,23 @@ cost_agg(Path *path, PlannerInfo *root,
 
 		/*
 		 * AGG_MIXED hashes at least one grouping set, so it is disabled when
-		 * enable_hashagg is off.  Any sorted grouping it also performs is
+		 * PGS_AGG_HASHED is unset.  Any sorted grouping it also performs is
 		 * costed separately, since create_groupingsets_path() calls
 		 * cost_agg() once per rollup and the non-hashed rollups come through
 		 * as AGG_SORTED.
 		 *
-		 * AGG_SORTED is disabled when enable_groupagg is off, but only when
+		 * AGG_SORTED is disabled when PGS_AGG_SORTED is unset, but only when
 		 * there are grouping columns.  The empty grouping set arrives with
 		 * numGroupCols == 0 and is computed like AGG_PLAIN, with no hashing
 		 * or sorting, so it isn't disabled.
 		 */
 		if (aggstrategy == AGG_MIXED)
 		{
-			if (!enable_hashagg)
+			if ((pgs_mask & PGS_AGG_HASHED) == 0)
 				++disabled_nodes;
 		}
-		else if (numGroupCols > 0 && !enable_groupagg)	/* AGG_SORTED */
+		else if (numGroupCols > 0 &&
+				 (pgs_mask & PGS_AGG_SORTED) == 0)	/* AGG_SORTED */
 			++disabled_nodes;
 	}
 	else
@@ -2901,8 +2903,8 @@ cost_agg(Path *path, PlannerInfo *root,
 		total_cost += cpu_tuple_cost * numGroups;
 		output_tuples = numGroups;
 
-		/* AGG_HASHED is disabled when enable_hashagg is off */
-		if (!enable_hashagg)
+		/* AGG_HASHED is disabled when PGS_AGG_HASHED is unset */
+		if ((pgs_mask & PGS_AGG_HASHED) == 0)
 			++disabled_nodes;
 	}
 
@@ -3373,7 +3375,8 @@ cost_group(Path *path, PlannerInfo *root,
 	}
 
 	path->rows = output_tuples;
-	path->disabled_nodes = input_disabled_nodes + (enable_groupagg ? 0 : 1);
+	path->disabled_nodes = input_disabled_nodes +
+		((path->parent->pgs_mask & PGS_AGG_SORTED) != 0 ? 0 : 1);
 	path->startup_cost = startup_cost;
 	path->total_cost = total_cost;
 }

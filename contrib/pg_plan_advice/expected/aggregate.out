@@ -1,0 +1,458 @@
+LOAD 'pg_plan_advice';
+SET max_parallel_workers_per_gather = 0;
+CREATE TABLE agg_dim (id int primary key, name text)
+	WITH (autovacuum_enabled = false);
+INSERT INTO agg_dim SELECT g, 'name' || (g % 10) FROM generate_series(1, 100) g;
+VACUUM ANALYZE agg_dim;
+CREATE TABLE agg_fact (id int not null, dim_id int not null, val int not null)
+	WITH (autovacuum_enabled = false);
+INSERT INTO agg_fact
+	SELECT g, (g % 100) + 1, g % 7 FROM generate_series(1, 100000) g;
+CREATE INDEX agg_fact_dim_id ON agg_fact (dim_id);
+VACUUM ANALYZE agg_fact;
+CREATE TABLE agg_other (id int primary key, dim_id int not null)
+	WITH (autovacuum_enabled = false);
+INSERT INTO agg_other SELECT g, (g % 100) + 1 FROM generate_series(1, 1000) g;
+VACUUM ANALYZE agg_other;
+-- Grouping one table: hashed or sorted.
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT dim_id, sum(val) FROM agg_fact f GROUP BY dim_id;
+          QUERY PLAN          
+------------------------------
+ HashAggregate
+   Group Key: dim_id
+   ->  Seq Scan on agg_fact f
+ Generated Plan Advice:
+   SEQ_SCAN(f)
+   HASH_AGG(f)
+   NO_GATHER(f)
+(7 rows)
+
+BEGIN;
+SET LOCAL pg_plan_advice.advice = 'group_agg(f)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT dim_id, sum(val) FROM agg_fact f GROUP BY dim_id;
+                      QUERY PLAN                      
+------------------------------------------------------
+ GroupAggregate
+   Group Key: dim_id
+   ->  Index Scan using agg_fact_dim_id on agg_fact f
+ Supplied Plan Advice:
+   GROUP_AGG(f) /* matched */
+ Generated Plan Advice:
+   INDEX_SCAN(f public.agg_fact_dim_id)
+   GROUP_AGG(f)
+   NO_GATHER(f)
+(9 rows)
+
+SET LOCAL pg_plan_advice.advice = 'hash_agg(f)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT dim_id, sum(val) FROM agg_fact f GROUP BY dim_id;
+          QUERY PLAN          
+------------------------------
+ HashAggregate
+   Group Key: dim_id
+   ->  Seq Scan on agg_fact f
+ Supplied Plan Advice:
+   HASH_AGG(f) /* matched */
+ Generated Plan Advice:
+   SEQ_SCAN(f)
+   HASH_AGG(f)
+   NO_GATHER(f)
+(9 rows)
+
+-- Advising both allows both; the one not used is reported as failed.
+SET LOCAL pg_plan_advice.advice = 'hash_agg(f) group_agg(f)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT dim_id, sum(val) FROM agg_fact f GROUP BY dim_id;
+              QUERY PLAN              
+--------------------------------------
+ HashAggregate
+   Group Key: dim_id
+   ->  Seq Scan on agg_fact f
+ Supplied Plan Advice:
+   HASH_AGG(f) /* matched */
+   GROUP_AGG(f) /* matched, failed */
+ Generated Plan Advice:
+   SEQ_SCAN(f)
+   HASH_AGG(f)
+   NO_GATHER(f)
+(10 rows)
+
+COMMIT;
+-- GROUP BY without aggregates can use a Group node.
+BEGIN;
+SET LOCAL pg_plan_advice.advice = 'group_agg(f)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT dim_id FROM agg_fact f GROUP BY dim_id;
+                        QUERY PLAN                         
+-----------------------------------------------------------
+ Group
+   Group Key: dim_id
+   ->  Index Only Scan using agg_fact_dim_id on agg_fact f
+ Supplied Plan Advice:
+   GROUP_AGG(f) /* matched */
+ Generated Plan Advice:
+   INDEX_ONLY_SCAN(f public.agg_fact_dim_id)
+   GROUP_AGG(f)
+   NO_GATHER(f)
+(9 rows)
+
+COMMIT;
+-- By default, eager aggregation puts a partial aggregate on agg_fact.
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT d.name, sum(f.val)
+	  FROM agg_fact f JOIN agg_dim d ON f.dim_id = d.id GROUP BY d.name;
+                   QUERY PLAN                   
+------------------------------------------------
+ Finalize GroupAggregate
+   Group Key: d.name
+   ->  Sort
+         Sort Key: d.name
+         ->  Hash Join
+               Hash Cond: (f.dim_id = d.id)
+               ->  Partial HashAggregate
+                     Group Key: f.dim_id
+                     ->  Seq Scan on agg_fact f
+               ->  Hash
+                     ->  Seq Scan on agg_dim d
+ Generated Plan Advice:
+   JOIN_ORDER(f d)
+   HASH_JOIN(d)
+   SEQ_SCAN(f d)
+   EAGER_AGG(f)
+   GROUP_AGG((f d))
+   HASH_AGG(f)
+   NO_EAGER_AGG(d)
+   NO_GATHER(f d)
+(20 rows)
+
+-- Forbid it, or ask for it with each strategy.
+BEGIN;
+SET LOCAL pg_plan_advice.advice = 'no_eager_agg(f d)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT d.name, sum(f.val)
+	  FROM agg_fact f JOIN agg_dim d ON f.dim_id = d.id GROUP BY d.name;
+               QUERY PLAN                
+-----------------------------------------
+ HashAggregate
+   Group Key: d.name
+   ->  Hash Join
+         Hash Cond: (f.dim_id = d.id)
+         ->  Seq Scan on agg_fact f
+         ->  Hash
+               ->  Seq Scan on agg_dim d
+ Supplied Plan Advice:
+   NO_EAGER_AGG(f) /* matched */
+   NO_EAGER_AGG(d) /* matched */
+ Generated Plan Advice:
+   JOIN_ORDER(f d)
+   HASH_JOIN(d)
+   SEQ_SCAN(f d)
+   HASH_AGG((f d))
+   NO_EAGER_AGG(f d)
+   NO_GATHER(f d)
+(17 rows)
+
+SET LOCAL pg_plan_advice.advice = 'eager_agg(f) group_agg(f) hash_agg((f d))';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT d.name, sum(f.val)
+	  FROM agg_fact f JOIN agg_dim d ON f.dim_id = d.id GROUP BY d.name;
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Finalize HashAggregate
+   Group Key: d.name
+   ->  Merge Join
+         Merge Cond: (f.dim_id = d.id)
+         ->  Partial GroupAggregate
+               Group Key: f.dim_id
+               ->  Index Scan using agg_fact_dim_id on agg_fact f
+         ->  Index Scan using agg_dim_pkey on agg_dim d
+ Supplied Plan Advice:
+   EAGER_AGG(f) /* matched */
+   GROUP_AGG(f) /* matched */
+   HASH_AGG((f d)) /* matched */
+ Generated Plan Advice:
+   JOIN_ORDER(f d)
+   MERGE_JOIN_PLAIN(d)
+   INDEX_SCAN(f public.agg_fact_dim_id d public.agg_dim_pkey)
+   EAGER_AGG(f)
+   GROUP_AGG(f)
+   HASH_AGG((f d))
+   NO_EAGER_AGG(d)
+   NO_GATHER(f d)
+(21 rows)
+
+SET LOCAL pg_plan_advice.advice = 'eager_agg(f) hash_agg(f) group_agg((f d))';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT d.name, sum(f.val)
+	  FROM agg_fact f JOIN agg_dim d ON f.dim_id = d.id GROUP BY d.name;
+                   QUERY PLAN                   
+------------------------------------------------
+ Finalize GroupAggregate
+   Group Key: d.name
+   ->  Sort
+         Sort Key: d.name
+         ->  Hash Join
+               Hash Cond: (f.dim_id = d.id)
+               ->  Partial HashAggregate
+                     Group Key: f.dim_id
+                     ->  Seq Scan on agg_fact f
+               ->  Hash
+                     ->  Seq Scan on agg_dim d
+ Supplied Plan Advice:
+   EAGER_AGG(f) /* matched */
+   HASH_AGG(f) /* matched */
+   GROUP_AGG((f d)) /* matched */
+ Generated Plan Advice:
+   JOIN_ORDER(f d)
+   HASH_JOIN(d)
+   SEQ_SCAN(f d)
+   EAGER_AGG(f)
+   GROUP_AGG((f d))
+   HASH_AGG(f)
+   NO_EAGER_AGG(d)
+   NO_GATHER(f d)
+(24 rows)
+
+-- Eager aggregation over all the grouped relations isn't eager aggregation.
+SET LOCAL pg_plan_advice.advice = 'eager_agg((f d))';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT d.name, sum(f.val)
+	  FROM agg_fact f JOIN agg_dim d ON f.dim_id = d.id GROUP BY d.name;
+                QUERY PLAN                
+------------------------------------------
+ HashAggregate
+   Group Key: d.name
+   ->  Hash Join
+         Hash Cond: (f.dim_id = d.id)
+         ->  Seq Scan on agg_fact f
+         ->  Hash
+               ->  Seq Scan on agg_dim d
+ Supplied Plan Advice:
+   EAGER_AGG((f d)) /* matched, failed */
+ Generated Plan Advice:
+   JOIN_ORDER(f d)
+   HASH_JOIN(d)
+   SEQ_SCAN(f d)
+   HASH_AGG((f d))
+   NO_EAGER_AGG(f d)
+   NO_GATHER(f d)
+(16 rows)
+
+-- Conflicting advice is not enforced.
+SET LOCAL pg_plan_advice.advice = 'eager_agg(f) no_eager_agg(f)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT d.name, sum(f.val)
+	  FROM agg_fact f JOIN agg_dim d ON f.dim_id = d.id GROUP BY d.name;
+                      QUERY PLAN                      
+------------------------------------------------------
+ Finalize GroupAggregate
+   Group Key: d.name
+   ->  Sort
+         Sort Key: d.name
+         ->  Hash Join
+               Hash Cond: (f.dim_id = d.id)
+               ->  Partial HashAggregate
+                     Group Key: f.dim_id
+                     ->  Seq Scan on agg_fact f
+               ->  Hash
+                     ->  Seq Scan on agg_dim d
+ Supplied Plan Advice:
+   EAGER_AGG(f) /* matched, conflicting */
+   NO_EAGER_AGG(f) /* matched, conflicting, failed */
+ Generated Plan Advice:
+   JOIN_ORDER(f d)
+   HASH_JOIN(d)
+   SEQ_SCAN(f d)
+   EAGER_AGG(f)
+   GROUP_AGG((f d))
+   HASH_AGG(f)
+   NO_EAGER_AGG(d)
+   NO_GATHER(f d)
+(23 rows)
+
+COMMIT;
+-- With three tables, forbidding the lowest placement leaves the planner free
+-- to place a partial aggregate higher up, or nowhere.
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT d.name, sum(f.val)
+	  FROM agg_fact f JOIN agg_dim d ON f.dim_id = d.id
+	  JOIN agg_other o ON o.dim_id = d.id
+	 GROUP BY d.name;
+                      QUERY PLAN                      
+------------------------------------------------------
+ Finalize HashAggregate
+   Group Key: d.name
+   ->  Hash Join
+         Hash Cond: (f.dim_id = d.id)
+         ->  Hash Join
+               Hash Cond: (o.dim_id = f.dim_id)
+               ->  Seq Scan on agg_other o
+               ->  Hash
+                     ->  Partial HashAggregate
+                           Group Key: f.dim_id
+                           ->  Seq Scan on agg_fact f
+         ->  Hash
+               ->  Seq Scan on agg_dim d
+ Generated Plan Advice:
+   JOIN_ORDER(o f d)
+   HASH_JOIN(f d)
+   SEQ_SCAN(o f d)
+   EAGER_AGG(f)
+   HASH_AGG((f d o) f)
+   NO_EAGER_AGG(d o)
+   NO_GATHER(f d o)
+(21 rows)
+
+BEGIN;
+SET LOCAL pg_plan_advice.advice = 'no_eager_agg(f)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT d.name, sum(f.val)
+	  FROM agg_fact f JOIN agg_dim d ON f.dim_id = d.id
+	  JOIN agg_other o ON o.dim_id = d.id
+	 GROUP BY d.name;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ HashAggregate
+   Group Key: d.name
+   ->  Hash Join
+         Hash Cond: (f.dim_id = d.id)
+         ->  Seq Scan on agg_fact f
+         ->  Hash
+               ->  Hash Join
+                     Hash Cond: (o.dim_id = d.id)
+                     ->  Seq Scan on agg_other o
+                     ->  Hash
+                           ->  Seq Scan on agg_dim d
+ Supplied Plan Advice:
+   NO_EAGER_AGG(f) /* matched */
+ Generated Plan Advice:
+   JOIN_ORDER(f (o d))
+   HASH_JOIN(d (d o))
+   SEQ_SCAN(f o d)
+   HASH_AGG((f d o))
+   NO_EAGER_AGG(f d o)
+   NO_GATHER(f d o)
+(20 rows)
+
+SET LOCAL pg_plan_advice.advice = 'eager_agg((f d)) no_eager_agg(o)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT d.name, sum(f.val)
+	  FROM agg_fact f JOIN agg_dim d ON f.dim_id = d.id
+	  JOIN agg_other o ON o.dim_id = d.id
+	 GROUP BY d.name;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Finalize HashAggregate
+   Group Key: d.name
+   ->  Hash Join
+         Hash Cond: (f.dim_id = o.dim_id)
+         ->  Partial HashAggregate
+               Group Key: f.dim_id, d.name, d.id
+               ->  Hash Join
+                     Hash Cond: (f.dim_id = d.id)
+                     ->  Seq Scan on agg_fact f
+                     ->  Hash
+                           ->  Seq Scan on agg_dim d
+         ->  Hash
+               ->  Seq Scan on agg_other o
+ Supplied Plan Advice:
+   EAGER_AGG((f d)) /* matched */
+   NO_EAGER_AGG(o) /* matched */
+ Generated Plan Advice:
+   JOIN_ORDER(f d o)
+   HASH_JOIN(d o)
+   SEQ_SCAN(f d o)
+   EAGER_AGG((f d))
+   HASH_AGG((f d o) (f d))
+   NO_EAGER_AGG(o)
+   NO_GATHER(f d o)
+(24 rows)
+
+SET LOCAL pg_plan_advice.advice = 'no_eager_agg(f d o)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT d.name, sum(f.val)
+	  FROM agg_fact f JOIN agg_dim d ON f.dim_id = d.id
+	  JOIN agg_other o ON o.dim_id = d.id
+	 GROUP BY d.name;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ HashAggregate
+   Group Key: d.name
+   ->  Hash Join
+         Hash Cond: (f.dim_id = d.id)
+         ->  Seq Scan on agg_fact f
+         ->  Hash
+               ->  Hash Join
+                     Hash Cond: (o.dim_id = d.id)
+                     ->  Seq Scan on agg_other o
+                     ->  Hash
+                           ->  Seq Scan on agg_dim d
+ Supplied Plan Advice:
+   NO_EAGER_AGG(f) /* matched */
+   NO_EAGER_AGG(d) /* matched */
+   NO_EAGER_AGG(o) /* matched */
+ Generated Plan Advice:
+   JOIN_ORDER(f (o d))
+   HASH_JOIN(d (d o))
+   SEQ_SCAN(f o d)
+   HASH_AGG((f d o))
+   NO_EAGER_AGG(f d o)
+   NO_GATHER(f d o)
+(22 rows)
+
+COMMIT;
+-- Making the nullable side of a semijoin unique is an aggregation step too.
+BEGIN;
+SET LOCAL pg_plan_advice.advice = 'semijoin_unique(o) hash_agg(o)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT * FROM agg_dim d WHERE d.id IN (SELECT dim_id FROM agg_other o);
+                QUERY PLAN                 
+-------------------------------------------
+ Hash Join
+   Hash Cond: (d.id = o.dim_id)
+   ->  Seq Scan on agg_dim d
+   ->  Hash
+         ->  HashAggregate
+               Group Key: o.dim_id
+               ->  Seq Scan on agg_other o
+ Supplied Plan Advice:
+   SEMIJOIN_UNIQUE(o) /* matched */
+   HASH_AGG(o) /* matched */
+ Generated Plan Advice:
+   JOIN_ORDER(d o)
+   HASH_JOIN(o)
+   SEQ_SCAN(d o)
+   SEMIJOIN_UNIQUE(o)
+   HASH_AGG(o)
+   NO_GATHER(d o)
+(17 rows)
+
+SET LOCAL pg_plan_advice.advice = 'semijoin_unique(o) group_agg(o)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT * FROM agg_dim d WHERE d.id IN (SELECT dim_id FROM agg_other o);
+                QUERY PLAN                 
+-------------------------------------------
+ Hash Join
+   Hash Cond: (o.dim_id = d.id)
+   ->  Unique
+         ->  Sort
+               Sort Key: o.dim_id
+               ->  Seq Scan on agg_other o
+   ->  Hash
+         ->  Seq Scan on agg_dim d
+ Supplied Plan Advice:
+   SEMIJOIN_UNIQUE(o) /* matched */
+   GROUP_AGG(o) /* matched */
+ Generated Plan Advice:
+   JOIN_ORDER(o d)
+   HASH_JOIN(d)
+   SEQ_SCAN(o d)
+   SEMIJOIN_UNIQUE(o)
+   GROUP_AGG(o)
+   NO_GATHER(d o)
+(18 rows)
+
+COMMIT;
+DROP TABLE agg_fact, agg_dim, agg_other;

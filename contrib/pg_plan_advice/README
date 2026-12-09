@@ -232,6 +232,37 @@ respectively, should be placed. Each argument to NO_GATHER() is a single
 relation that should not appear beneath any Gather or Gather Merge node;
 that is, parallelism should not be used.
 
+Aggregation
+===========
+
+Each argument to HASH_AGG() or GROUP_AGG() is a single relation or an exact
+set of relations whose rows an aggregation step groups; that step should
+hash or sort, respectively. This covers the grouping step of a query level,
+whose argument is every relation in that level; a partial aggregate placed
+by eager aggregation, whose argument is the relations beneath it; and the
+aggregate or sort-based Unique step that makes the nullable side of a
+semijoin unique. A partial
+aggregate and the aggregate that finalizes it cover the same relations, so
+when one hashes and the other sorts, the advice names those relations in
+both HASH_AGG() and GROUP_AGG(), and either strategy is then allowed for
+either step. A DISTINCT step whose input is the grouped rows covers the same
+relations as the grouping step, but advice has no effect on it.
+
+Each argument to EAGER_AGG() is a single relation or an exact set of
+relations on top of which eager aggregation should place a partial
+aggregate, below some join. It should be a proper subset of the relations
+being grouped; a partial aggregate on top of all of them is not eager
+aggregation, and advice doesn't distinguish it from parallel aggregation.
+Each argument to NO_EAGER_AGG() is a single relation that should not appear
+beneath a partial aggregate placed by eager aggregation. Generated advice
+names every relation of a query level where the planner considered eager
+aggregation in one or the other.
+
+EAGER_AGG() can only request a placement that the planner considers:
+eager aggregation places a partial aggregate on the lowest scan or join it
+deems useful, as set by min_eager_agg_group_size, and NO_EAGER_AGG() on the
+relations below that can move it up. Advice can't place one anywhere else.
+
 Implicit Join Order Constraints
 ===============================
 
@@ -248,13 +279,9 @@ the advice altogether.
 Future Work
 ===========
 
-We don't handle choice of aggregation: it would be nice to be able to force
-sorted or grouped aggregation. I'm guessing this can be left to future work.
-
-More seriously, we don't know anything about eager aggregation, which could
-have a large impact on the shape of the plan tree. XXX: This needs some study
-to determine how large a problem it is, and might need to be fixed sooner
-rather than later.
+Aggregation advice doesn't cover DISTINCT, set operations or partitionwise
+aggregation, and it can only accept or reject the placement of a partial
+aggregate that eager aggregation chooses, not request another one.
 
 We don't offer any control over estimates, only outcomes. It seems like a
 good idea to incorporate that ability at some future point, as pg_hint_plan

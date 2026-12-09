@@ -39,17 +39,28 @@
  * likely to happen when partitionwise join is in use, but could happen for
  * Gather or Gather Merge even without that, if one of those appears below
  * an Append or MergeAppend node for a single table.
+ *
+ * Each Agg or Group node that groups rows is a query feature too: the
+ * strategy it uses is advised as HASH_AGG or GROUP_AGG over the relations
+ * whose rows it aggregates, and a partial aggregate inside a join problem,
+ * placed there by eager aggregation, is advised as EAGER_AGG.  The grouping
+ * step of a query level is recorded as PGPAQF_GROUPING, which is not
+ * advised itself but tells us which relations to name in NO_EAGER_AGG.
  */
 typedef enum pgpa_qf_type
 {
 	PGPAQF_GATHER,
 	PGPAQF_GATHER_MERGE,
 	PGPAQF_SEMIJOIN_NON_UNIQUE,
-	PGPAQF_SEMIJOIN_UNIQUE
+	PGPAQF_SEMIJOIN_UNIQUE,
+	PGPAQF_EAGER_AGG,
+	PGPAQF_GROUP_AGG,
+	PGPAQF_HASH_AGG,
+	PGPAQF_GROUPING
 	/* update NUM_PGPA_QF_TYPES if you add anything here */
 } pgpa_qf_type;
 
-#define NUM_PGPA_QF_TYPES ((int) PGPAQF_SEMIJOIN_UNIQUE + 1)
+#define NUM_PGPA_QF_TYPES ((int) PGPAQF_GROUPING + 1)
 
 /*
  * For each query feature, we keep track of the feature type and the set of
@@ -74,6 +85,9 @@ typedef struct pgpa_query_feature
  * no_gather_scans is the set of scan RTIs for which NO_GATHER advice should
  * be generated.
  *
+ * no_eager_agg_scans is the set of scan RTIs for which NO_EAGER_AGG advice
+ * should be generated.
+ *
  * toplevel_unrolled_joins is a list of all pgpa_unrolled_join objects that
  * are not a child of some other pgpa_unrolled_join.
  *
@@ -96,6 +110,7 @@ typedef struct pgpa_plan_walker_context
 	PlannedStmt *pstmt;
 	List	   *scans[NUM_PGPA_SCAN_STRATEGY];
 	Bitmapset  *no_gather_scans;
+	Bitmapset  *no_eager_agg_scans;
 	List	   *toplevel_unrolled_joins;
 	List	   *join_strategies[NUM_PGPA_JOIN_STRATEGY];
 	List	   *query_features[NUM_PGPA_QF_TYPES];

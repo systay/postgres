@@ -269,6 +269,7 @@ static RelOptInfo *create_partial_grouping_paths(PlannerInfo *root,
 												 grouping_sets_data *gd,
 												 GroupPathExtraData *extra,
 												 bool force_rel_creation);
+static void add_non_eager_path(RelOptInfo *rel, bool partial, Path *path);
 static Path *make_ordered_path(PlannerInfo *root,
 							   RelOptInfo *rel,
 							   Path *path,
@@ -502,7 +503,8 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 	 * index scan paths.
 	 */
 	glob->default_pgs_mask = PGS_APPEND | PGS_MERGE_APPEND | PGS_FOREIGNJOIN |
-		PGS_GATHER | PGS_CONSIDER_NONPARTIAL;
+		PGS_GATHER | PGS_CONSIDER_NONPARTIAL | PGS_CONSIDER_EAGER_AGG |
+		PGS_AGG_WITHOUT_EAGER;
 	if (enable_tidscan)
 		glob->default_pgs_mask |= PGS_TIDSCAN;
 	if (enable_seqscan)
@@ -533,6 +535,10 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 		glob->default_pgs_mask |= PGS_GATHER_MERGE;
 	if (enable_partitionwise_join)
 		glob->default_pgs_mask |= PGS_CONSIDER_PARTITIONWISE;
+	if (enable_hashagg)
+		glob->default_pgs_mask |= PGS_AGG_HASHED;
+	if (enable_groupagg)
+		glob->default_pgs_mask |= PGS_AGG_SORTED;
 
 	/* Allow plugins to take control after we've initialized "glob" */
 	if (planner_setup_hook)
@@ -7493,17 +7499,17 @@ add_paths_to_grouping_rel(PlannerInfo *root, RelOptInfo *input_rel,
 					 * We have aggregation, possibly with plain GROUP BY. Make
 					 * an AggPath.
 					 */
-					add_path(grouped_rel, (Path *)
-							 create_agg_path(root,
-											 grouped_rel,
-											 path,
-											 grouped_rel->reltarget,
-											 parse->groupClause ? AGG_SORTED : AGG_PLAIN,
-											 AGGSPLIT_SIMPLE,
-											 info->clauses,
-											 havingQual,
-											 agg_costs,
-											 dNumGroups));
+					add_non_eager_path(grouped_rel, false, (Path *)
+									   create_agg_path(root,
+													   grouped_rel,
+													   path,
+													   grouped_rel->reltarget,
+													   parse->groupClause ? AGG_SORTED : AGG_PLAIN,
+													   AGGSPLIT_SIMPLE,
+													   info->clauses,
+													   havingQual,
+													   agg_costs,
+													   dNumGroups));
 				}
 				else if (parse->groupClause)
 				{
@@ -7511,13 +7517,13 @@ add_paths_to_grouping_rel(PlannerInfo *root, RelOptInfo *input_rel,
 					 * We have GROUP BY without aggregation or grouping sets.
 					 * Make a GroupPath.
 					 */
-					add_path(grouped_rel, (Path *)
-							 create_group_path(root,
-											   grouped_rel,
-											   path,
-											   info->clauses,
-											   havingQual,
-											   dNumGroups));
+					add_non_eager_path(grouped_rel, false, (Path *)
+									   create_group_path(root,
+														 grouped_rel,
+														 path,
+														 info->clauses,
+														 havingQual,
+														 dNumGroups));
 				}
 				else
 				{
@@ -7606,16 +7612,16 @@ add_paths_to_grouping_rel(PlannerInfo *root, RelOptInfo *input_rel,
 			 * Generate a HashAgg Path.  We just need an Agg over the
 			 * cheapest-total input path, since input order won't matter.
 			 */
-			add_path(grouped_rel, (Path *)
-					 create_agg_path(root, grouped_rel,
-									 cheapest_path,
-									 grouped_rel->reltarget,
-									 AGG_HASHED,
-									 AGGSPLIT_SIMPLE,
-									 root->processed_groupClause,
-									 havingQual,
-									 agg_costs,
-									 dNumGroups));
+			add_non_eager_path(grouped_rel, false, (Path *)
+							   create_agg_path(root, grouped_rel,
+											   cheapest_path,
+											   grouped_rel->reltarget,
+											   AGG_HASHED,
+											   AGGSPLIT_SIMPLE,
+											   root->processed_groupClause,
+											   havingQual,
+											   agg_costs,
+											   dNumGroups));
 		}
 
 		/*
@@ -7827,25 +7833,25 @@ create_partial_grouping_paths(PlannerInfo *root,
 					continue;
 
 				if (parse->hasAggs)
-					add_path(partially_grouped_rel, (Path *)
-							 create_agg_path(root,
-											 partially_grouped_rel,
-											 path,
-											 partially_grouped_rel->reltarget,
-											 parse->groupClause ? AGG_SORTED : AGG_PLAIN,
-											 AGGSPLIT_INITIAL_SERIAL,
-											 info->clauses,
-											 NIL,
-											 agg_partial_costs,
-											 dNumPartialGroups));
+					add_non_eager_path(partially_grouped_rel, false, (Path *)
+									   create_agg_path(root,
+													   partially_grouped_rel,
+													   path,
+													   partially_grouped_rel->reltarget,
+													   parse->groupClause ? AGG_SORTED : AGG_PLAIN,
+													   AGGSPLIT_INITIAL_SERIAL,
+													   info->clauses,
+													   NIL,
+													   agg_partial_costs,
+													   dNumPartialGroups));
 				else
-					add_path(partially_grouped_rel, (Path *)
-							 create_group_path(root,
-											   partially_grouped_rel,
-											   path,
-											   info->clauses,
-											   NIL,
-											   dNumPartialGroups));
+					add_non_eager_path(partially_grouped_rel, false, (Path *)
+									   create_group_path(root,
+														 partially_grouped_rel,
+														 path,
+														 info->clauses,
+														 NIL,
+														 dNumPartialGroups));
 			}
 		}
 	}
@@ -7885,25 +7891,25 @@ create_partial_grouping_paths(PlannerInfo *root,
 					continue;
 
 				if (parse->hasAggs)
-					add_partial_path(partially_grouped_rel, (Path *)
-									 create_agg_path(root,
-													 partially_grouped_rel,
-													 path,
-													 partially_grouped_rel->reltarget,
-													 parse->groupClause ? AGG_SORTED : AGG_PLAIN,
-													 AGGSPLIT_INITIAL_SERIAL,
-													 info->clauses,
-													 NIL,
-													 agg_partial_costs,
-													 dNumPartialPartialGroups));
-				else
-					add_partial_path(partially_grouped_rel, (Path *)
-									 create_group_path(root,
+					add_non_eager_path(partially_grouped_rel, true, (Path *)
+									   create_agg_path(root,
 													   partially_grouped_rel,
 													   path,
+													   partially_grouped_rel->reltarget,
+													   parse->groupClause ? AGG_SORTED : AGG_PLAIN,
+													   AGGSPLIT_INITIAL_SERIAL,
 													   info->clauses,
 													   NIL,
+													   agg_partial_costs,
 													   dNumPartialPartialGroups));
+				else
+					add_non_eager_path(partially_grouped_rel, true, (Path *)
+									   create_group_path(root,
+														 partially_grouped_rel,
+														 path,
+														 info->clauses,
+														 NIL,
+														 dNumPartialPartialGroups));
 			}
 		}
 	}
@@ -7916,17 +7922,17 @@ create_partial_grouping_paths(PlannerInfo *root,
 		/* Checked above */
 		Assert(parse->hasAggs || parse->groupClause);
 
-		add_path(partially_grouped_rel, (Path *)
-				 create_agg_path(root,
-								 partially_grouped_rel,
-								 cheapest_total_path,
-								 partially_grouped_rel->reltarget,
-								 AGG_HASHED,
-								 AGGSPLIT_INITIAL_SERIAL,
-								 root->processed_groupClause,
-								 NIL,
-								 agg_partial_costs,
-								 dNumPartialGroups));
+		add_non_eager_path(partially_grouped_rel, false, (Path *)
+						   create_agg_path(root,
+										   partially_grouped_rel,
+										   cheapest_total_path,
+										   partially_grouped_rel->reltarget,
+										   AGG_HASHED,
+										   AGGSPLIT_INITIAL_SERIAL,
+										   root->processed_groupClause,
+										   NIL,
+										   agg_partial_costs,
+										   dNumPartialGroups));
 	}
 
 	/*
@@ -7934,17 +7940,17 @@ create_partial_grouping_paths(PlannerInfo *root,
 	 */
 	if (can_hash && cheapest_partial_path != NULL)
 	{
-		add_partial_path(partially_grouped_rel, (Path *)
-						 create_agg_path(root,
-										 partially_grouped_rel,
-										 cheapest_partial_path,
-										 partially_grouped_rel->reltarget,
-										 AGG_HASHED,
-										 AGGSPLIT_INITIAL_SERIAL,
-										 root->processed_groupClause,
-										 NIL,
-										 agg_partial_costs,
-										 dNumPartialPartialGroups));
+		add_non_eager_path(partially_grouped_rel, true, (Path *)
+						   create_agg_path(root,
+										   partially_grouped_rel,
+										   cheapest_partial_path,
+										   partially_grouped_rel->reltarget,
+										   AGG_HASHED,
+										   AGGSPLIT_INITIAL_SERIAL,
+										   root->processed_groupClause,
+										   NIL,
+										   agg_partial_costs,
+										   dNumPartialPartialGroups));
 	}
 
 	/*
@@ -8066,6 +8072,25 @@ make_ordered_path(PlannerInfo *root, RelOptInfo *rel, Path *path,
 	}
 
 	return path;
+}
+
+/*
+ * add_non_eager_path
+ *
+ * Add a grouping path that aggregates the input rel's rows directly, rather
+ * than finalizing a partial aggregate placed by eager aggregation.  It is
+ * disabled when PGS_AGG_WITHOUT_EAGER is unset, so that a plugin can insist
+ * on eager aggregation.
+ */
+static void
+add_non_eager_path(RelOptInfo *rel, bool partial, Path *path)
+{
+	if ((rel->pgs_mask & PGS_AGG_WITHOUT_EAGER) == 0)
+		path->disabled_nodes++;
+	if (partial)
+		add_partial_path(rel, path);
+	else
+		add_path(rel, path);
 }
 
 /*
