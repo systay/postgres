@@ -257,7 +257,9 @@ jobs:
             sel=$(printf '%s\n' "$MSG" | sed -n 's/^ci-os-only: //p' | head -n 1)
             echo "ci-os-only selection: $sel"
           else
-            sel="$all_os"
+            # test-plan-variants branch only: Linux unless a commit asks
+            # for more. Drop before sending upstream.
+            sel="linux"
           fi
           for o in $all_os; do
             if echo " $sel " | grep -qE "[ ,]$o[ ,]"; then
