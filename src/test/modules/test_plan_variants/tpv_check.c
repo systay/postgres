@@ -915,13 +915,11 @@ tpv_ExecutorStart(QueryDesc *queryDesc, int eflags)
 		pending = NULL;
 
 		/*
-		 * Check a cursor now: its rows are fetched piecemeal, maybe only when
-		 * the transaction commits, which is no place to run variants.
-		 * Anything else is checked once it has run to completion, so that the
-		 * variants come after the statement itself and don't change what it
-		 * observes, such as whether a SQL function's plan was already cached.
+		 * Check a holdable cursor now: it may be run to completion while the
+		 * transaction commits, which is no place to run variants.  Anything
+		 * else is checked when it first runs; see tpv_ExecutorRun.
 		 */
-		if ((p->cursor_options & (CURSOR_OPT_SCROLL | CURSOR_OPT_NO_SCROLL)) != 0)
+		if ((p->cursor_options & CURSOR_OPT_HOLD) != 0)
 		{
 			run_check(p, queryDesc);
 			MemoryContextReset(pending_cxt);
@@ -952,8 +950,10 @@ tpv_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 	tpv_pending *p = NULL;
 
 	/*
-	 * Only a run that fetches every row completes the statement; one that
-	 * fetches a limited number, as a client may ask for, leaves it unchecked.
+	 * On the first run of a claimed statement, check it.  When this run
+	 * fetches every row, do so after it, so that the statement runs before
+	 * its variants do.  When it fetches only some rows, as a cursor does,
+	 * check it before, while it has fetched none.
 	 */
 	if (claimed != NULL && !in_check && nesting_level == 0 &&
 		plan_has_serial(queryDesc->plannedstmt, claimed->serial))
@@ -961,7 +961,10 @@ tpv_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 		if (count == 0 && ScanDirectionIsForward(direction))
 			p = claimed;
 		else
+		{
+			run_check(claimed, queryDesc);
 			drop_claimed();
+		}
 	}
 
 	nesting_level++;
