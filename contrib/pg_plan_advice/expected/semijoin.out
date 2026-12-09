@@ -430,6 +430,7 @@ SELECT 1 FROM generate_series(1, 1000) g WHERE EXISTS
    SEQ_SCAN(sj_narrow)
    INDEX_ONLY_SCAN(t2 public.sj_narrow_pkey)
    SEMIJOIN_UNIQUE((t2 sj_narrow "*RESULT*"))
+   GROUP_AGG((t2 sj_narrow "*RESULT*"))
    NO_GATHER(g t2 sj_narrow "*RESULT*")
-(20 rows)
+(21 rows)
 

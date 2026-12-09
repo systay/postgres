@@ -1,3 +1,4 @@
+LOAD 'pg_plan_advice';
 SET max_parallel_workers_per_gather = 0;
 CREATE TABLE agg_dim (id int primary key, name text)
 	WITH (autovacuum_enabled = false);
@@ -335,6 +336,40 @@ EXPLAIN (COSTS OFF, PLAN_ADVICE)
    NO_GATHER(f d o)
 (20 rows)
 
+SET LOCAL pg_plan_advice.advice = 'eager_agg((f d)) no_eager_agg(o)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT d.name, sum(f.val)
+	  FROM agg_fact f JOIN agg_dim d ON f.dim_id = d.id
+	  JOIN agg_other o ON o.dim_id = d.id
+	 GROUP BY d.name;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Finalize HashAggregate
+   Group Key: d.name
+   ->  Hash Join
+         Hash Cond: (f.dim_id = o.dim_id)
+         ->  Partial HashAggregate
+               Group Key: f.dim_id, d.name, d.id
+               ->  Hash Join
+                     Hash Cond: (f.dim_id = d.id)
+                     ->  Seq Scan on agg_fact f
+                     ->  Hash
+                           ->  Seq Scan on agg_dim d
+         ->  Hash
+               ->  Seq Scan on agg_other o
+ Supplied Plan Advice:
+   EAGER_AGG((f d)) /* matched */
+   NO_EAGER_AGG(o) /* matched */
+ Generated Plan Advice:
+   JOIN_ORDER(f d o)
+   HASH_JOIN(d o)
+   SEQ_SCAN(f d o)
+   EAGER_AGG((f d))
+   HASH_AGG((f d o) (f d))
+   NO_EAGER_AGG(o)
+   NO_GATHER(f d o)
+(24 rows)
+
 SET LOCAL pg_plan_advice.advice = 'no_eager_agg(f d o)';
 EXPLAIN (COSTS OFF, PLAN_ADVICE)
 	SELECT d.name, sum(f.val)
@@ -409,14 +444,15 @@ EXPLAIN (COSTS OFF, PLAN_ADVICE)
          ->  Seq Scan on agg_dim d
  Supplied Plan Advice:
    SEMIJOIN_UNIQUE(o) /* matched */
-   GROUP_AGG(o) /* matched, failed */
+   GROUP_AGG(o) /* matched */
  Generated Plan Advice:
    JOIN_ORDER(o d)
    HASH_JOIN(d)
    SEQ_SCAN(o d)
    SEMIJOIN_UNIQUE(o)
+   GROUP_AGG(o)
    NO_GATHER(d o)
-(17 rows)
+(18 rows)
 
 COMMIT;
 DROP TABLE agg_fact, agg_dim, agg_other;
