@@ -55,13 +55,22 @@ typedef enum tpv_skip
 	TPV_SKIP_UNORDERED_ARRAY,	/* ARRAY(SELECT ...) without a total order */
 	TPV_SKIP_NONDET_COLLATION,	/* grouping under a nondeterministic collation */
 	TPV_SKIP_SERIALIZABLE,		/* variants would add predicate locks */
+	TPV_SKIP_STORAGE,			/* inspects how a value is stored */
 	TPV_NUM_SKIPS
 } tpv_skip;
 
 static const char *const skip_names[] = {
 	"none", "volatile", "row_marks", "writes", "tablesample",
 	"nested_limit", "window", "ordered_agg", "unordered_array",
-	"nondet_collation", "serializable",
+	"nondet_collation", "serializable", "storage",
+};
+
+/*
+ * These report how a value is stored, which differs between a heap tuple
+ * and an index tuple holding the same value.
+ */
+static const char *const storage_funcs[] = {
+	"pg_column_size", "pg_column_compression", "pg_column_toast_chunk_id",
 };
 
 /* The query saved at planning time, waiting for its execution. */
@@ -219,6 +228,20 @@ scan_walker(Node *node, scan_state *st)
 			return true;
 		}
 		return false;
+	}
+
+	if (IsA(node, FuncExpr))
+	{
+		char	   *name = get_func_name(((FuncExpr *) node)->funcid);
+
+		for (int i = 0; name != NULL && i < lengthof(storage_funcs); i++)
+		{
+			if (strcmp(name, storage_funcs[i]) == 0)
+			{
+				st->skip = TPV_SKIP_STORAGE;
+				return true;
+			}
+		}
 	}
 
 	/* ARRAY(SELECT ...) keeps its rows in the order the plan returns. */
@@ -479,10 +502,15 @@ run_variant(tpv_pending *p, const char *advice, ParamListInfo params,
 		timed_out = false;
 		if (tpv_variant_timeout > 0)
 			enable_timeout_after(timeout_id, tpv_variant_timeout);
-		ExecutorStart(qd, 0);
-		ExecutorRun(qd, ForwardScanDirection, 0);
-		ExecutorFinish(qd);
-		ExecutorEnd(qd);
+		/*
+		 * Bypass the executor hooks: extensions such as pg_stat_statements
+		 * and auto_explain must not see the variants, or their output would
+		 * change.
+		 */
+		standard_ExecutorStart(qd, 0);
+		standard_ExecutorRun(qd, ForwardScanDirection, 0);
+		standard_ExecutorFinish(qd);
+		standard_ExecutorEnd(qd);
 		stop_timer();
 		FreeQueryDesc(qd);
 		AtEOXact_GUC(false, nestlevel);
@@ -572,7 +600,7 @@ check_query(tpv_pending *p, ParamListInfo params, Snapshot snapshot)
 		if (!v->roundtrip_ok)
 		{
 			stats.roundtrip++;
-			report("roundtrip", p, NULL, v->advice, NULL);
+			report("roundtrip", p, NULL, v->advice, v->roundtrip_detail);
 		}
 	}
 

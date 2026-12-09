@@ -919,6 +919,13 @@ add_variant(tpv_ctx *ctx, tpv_result *result, HTAB *seen, tpv_outcome *out)
 	plan_scratch(ctx, out->generated, &again);
 	v->roundtrip_ok = again.ok && again.clean &&
 		strcmp(again.generated, out->generated) == 0;
+	if (!again.ok)
+		v->roundtrip_detail = psprintf("planning with it failed: %s",
+									   again.error);
+	else
+		v->roundtrip_detail = psprintf("feedback %s, advice back:\n%s",
+									   again.clean ? "clean" : "not clean",
+									   again.generated ? again.generated : "");
 	result->variants = lappend(result->variants, v);
 }
 

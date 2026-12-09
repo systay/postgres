@@ -32,6 +32,7 @@ typedef struct tpv_variant
 	 * same advice back. False means a bug in pg_plan_advice.
 	 */
 	bool		roundtrip_ok;
+	char	   *roundtrip_detail;	/* what the second planning returned */
 } tpv_variant;
 
 typedef struct tpv_result
