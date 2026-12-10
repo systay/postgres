@@ -22,8 +22,11 @@
 #include <limits.h>
 #include <math.h>
 
+#include "access/htup_details.h"
 #include "access/transam.h"
 #include "access/xact.h"
+#include "catalog/pg_language_d.h"
+#include "catalog/pg_proc.h"
 #include "catalog/pg_type_d.h"
 #include "common/hashfn.h"
 #include "executor/executor.h"
@@ -42,6 +45,7 @@
 #include "utils/memutils.h"
 #include "utils/resowner.h"
 #include "utils/snapmgr.h"
+#include "utils/syscache.h"
 #include "utils/timeout.h"
 
 /* Why a query was not checked. */
@@ -59,13 +63,14 @@ typedef enum tpv_skip
 	TPV_SKIP_NONDET_COLLATION,	/* grouping under a nondeterministic collation */
 	TPV_SKIP_SERIALIZABLE,		/* variants would add predicate locks */
 	TPV_SKIP_STORAGE,			/* inspects how a value is stored */
+	TPV_SKIP_CACHED_PLANS,		/* calls a function that keeps its plans */
 	TPV_NUM_SKIPS
 } tpv_skip;
 
 static const char *const skip_names[] = {
 	"none", "volatile", "row_marks", "writes", "tablesample",
 	"nested_limit", "window", "ordered_agg", "unordered_array",
-	"nondet_collation", "serializable", "storage",
+	"nondet_collation", "serializable", "storage", "cached_plans",
 };
 
 /*
@@ -170,6 +175,7 @@ static const char *const ordered_aggs[] = {
 };
 
 static bool fully_ordered(Query *q);
+static bool keeps_plans(Oid funcid, void *context);
 static void count_agg_advice(tpv_result *result);
 
 /*
@@ -261,6 +267,19 @@ scan_walker(Node *node, scan_state *st)
 		}
 	}
 
+	/*
+	 * A function in SQL or a procedural language keeps the plans of its
+	 * queries across calls, and its plan cache switches to a generic plan
+	 * after a number of calls.  Every variant calls it again, at planning
+	 * time if its arguments are constant, so the statement's own later calls
+	 * would find a different plan cache than without the variants.
+	 */
+	if (check_functions_in_node(node, keeps_plans, NULL))
+	{
+		st->skip = TPV_SKIP_CACHED_PLANS;
+		return true;
+	}
+
 	/* ARRAY(SELECT ...) keeps its rows in the order the plan returns. */
 	if (IsA(node, SubLink) &&
 		((SubLink *) node)->subLinkType == ARRAY_SUBLINK &&
@@ -319,6 +338,21 @@ scan_walker(Node *node, scan_state *st)
 	}
 
 	return expression_tree_walker(node, scan_walker, st);
+}
+
+/* Is the function written in a language other than C or internal? */
+static bool
+keeps_plans(Oid funcid, void *context)
+{
+	HeapTuple	tp;
+	Oid			lang;
+
+	tp = SearchSysCache1(PROCOID, ObjectIdGetDatum(funcid));
+	if (!HeapTupleIsValid(tp))
+		return false;
+	lang = ((Form_pg_proc) GETSTRUCT(tp))->prolang;
+	ReleaseSysCache(tp);
+	return lang != INTERNALlanguageId && lang != ClanguageId;
 }
 
 /*
