@@ -120,8 +120,8 @@ SET LOCAL pg_plan_advice.advice = 'hash_agg(f)';
 EXPLAIN (COSTS OFF, PLAN_ADVICE)
 	SELECT dim_id, val, sum(id) FROM agg_fact f
 	 GROUP BY GROUPING SETS ((dim_id), (dim_id, val), ());
--- varbit can't be hashed, so its grouping set is sorted even under
--- hash_agg, which then fails; allowing both strategies is followed.
+-- varbit can't be hashed, so the planner sorts for every grouping set
+-- even under hash_agg, which then fails.
 SET LOCAL pg_plan_advice.advice = 'hash_agg(f)';
 EXPLAIN (COSTS OFF, PLAN_ADVICE)
 	SELECT dim_id, val::bit(8)::varbit AS v, sum(id) FROM agg_fact f
@@ -130,6 +130,12 @@ SET LOCAL pg_plan_advice.advice = 'hash_agg(f) group_agg(f)';
 EXPLAIN (COSTS OFF, PLAN_ADVICE)
 	SELECT dim_id, val::bit(8)::varbit AS v, sum(id) FROM agg_fact f
 	 GROUP BY GROUPING SETS ((dim_id), (val::bit(8)::varbit));
+-- Nested grouping sets, as in the grouping sets regression test: a plan
+-- that hashes some sets and sorts for others fails hash_agg alone.
+SET LOCAL pg_plan_advice.advice = 'hash_agg(f)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT dim_id, val, sum(id) FROM agg_fact f
+	 GROUP BY GROUPING SETS (dim_id, GROUPING SETS (dim_id, CUBE (val)));
 COMMIT;
 
 DROP TABLE agg_fact, agg_dim, agg_other;

@@ -494,5 +494,47 @@ EXPLAIN (COSTS OFF, PLAN_ADVICE)
    NO_GATHER(f)
 (11 rows)
 
+-- varbit can't be hashed, so the planner sorts for every grouping set
+-- even under hash_agg, which then fails.
+SET LOCAL pg_plan_advice.advice = 'hash_agg(f)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT dim_id, val::bit(8)::varbit AS v, sum(id) FROM agg_fact f
+	 GROUP BY GROUPING SETS ((dim_id), (val::bit(8)::varbit));
+                      QUERY PLAN                      
+------------------------------------------------------
+ GroupAggregate
+   Disabled: true
+   Group Key: dim_id
+   Sort Key: ((val)::bit(8))::bit varying
+     Group Key: ((val)::bit(8))::bit varying
+   ->  Index Scan using agg_fact_dim_id on agg_fact f
+ Supplied Plan Advice:
+   HASH_AGG(f) /* matched, failed */
+ Generated Plan Advice:
+   INDEX_SCAN(f public.agg_fact_dim_id)
+   GROUP_AGG(f)
+   NO_GATHER(f)
+(12 rows)
+
+SET LOCAL pg_plan_advice.advice = 'hash_agg(f) group_agg(f)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT dim_id, val::bit(8)::varbit AS v, sum(id) FROM agg_fact f
+	 GROUP BY GROUPING SETS ((dim_id), (val::bit(8)::varbit));
+                      QUERY PLAN                      
+------------------------------------------------------
+ GroupAggregate
+   Group Key: dim_id
+   Sort Key: ((val)::bit(8))::bit varying
+     Group Key: ((val)::bit(8))::bit varying
+   ->  Index Scan using agg_fact_dim_id on agg_fact f
+ Supplied Plan Advice:
+   HASH_AGG(f) /* matched, failed */
+   GROUP_AGG(f) /* matched */
+ Generated Plan Advice:
+   INDEX_SCAN(f public.agg_fact_dim_id)
+   GROUP_AGG(f)
+   NO_GATHER(f)
+(12 rows)
+
 COMMIT;
 DROP TABLE agg_fact, agg_dim, agg_other;
