@@ -536,5 +536,27 @@ EXPLAIN (COSTS OFF, PLAN_ADVICE)
    NO_GATHER(f)
 (12 rows)
 
+-- Nested grouping sets, as in the grouping sets regression test: here
+-- every set with columns is hashed, so hash_agg alone is followed.
+SET LOCAL pg_plan_advice.advice = 'hash_agg(f)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT dim_id, val, sum(id) FROM agg_fact f
+	 GROUP BY GROUPING SETS (dim_id, GROUPING SETS (dim_id, CUBE (val)));
+          QUERY PLAN          
+------------------------------
+ MixedAggregate
+   Hash Key: dim_id
+   Hash Key: dim_id
+   Hash Key: val
+   Group Key: ()
+   ->  Seq Scan on agg_fact f
+ Supplied Plan Advice:
+   HASH_AGG(f) /* matched */
+ Generated Plan Advice:
+   SEQ_SCAN(f)
+   HASH_AGG(f)
+   NO_GATHER(f)
+(12 rows)
+
 COMMIT;
 DROP TABLE agg_fact, agg_dim, agg_other;

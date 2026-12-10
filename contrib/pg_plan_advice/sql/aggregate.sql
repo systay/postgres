@@ -130,12 +130,22 @@ SET LOCAL pg_plan_advice.advice = 'hash_agg(f) group_agg(f)';
 EXPLAIN (COSTS OFF, PLAN_ADVICE)
 	SELECT dim_id, val::bit(8)::varbit AS v, sum(id) FROM agg_fact f
 	 GROUP BY GROUPING SETS ((dim_id), (val::bit(8)::varbit));
--- Nested grouping sets, as in the grouping sets regression test: a plan
--- that hashes some sets and sorts for others fails hash_agg alone.
+-- Nested grouping sets, as in the grouping sets regression test: here
+-- every set with columns is hashed, so hash_agg alone is followed.
 SET LOCAL pg_plan_advice.advice = 'hash_agg(f)';
 EXPLAIN (COSTS OFF, PLAN_ADVICE)
 	SELECT dim_id, val, sum(id) FROM agg_fact f
 	 GROUP BY GROUPING SETS (dim_id, GROUPING SETS (dim_id, CUBE (val)));
+-- Input sorted by an index scan can feed a sorted pass for dim_id while val
+-- is hashed; if so, hash_agg alone fails, and allowing both is followed.
+SET LOCAL pg_plan_advice.advice = 'index_scan(f public.agg_fact_dim_id) hash_agg(f)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT dim_id, val, sum(id) FROM agg_fact f
+	 GROUP BY GROUPING SETS ((dim_id), (val));
+SET LOCAL pg_plan_advice.advice = 'index_scan(f public.agg_fact_dim_id) hash_agg(f) group_agg(f)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT dim_id, val, sum(id) FROM agg_fact f
+	 GROUP BY GROUPING SETS ((dim_id), (val));
 COMMIT;
 
 DROP TABLE agg_fact, agg_dim, agg_other;
