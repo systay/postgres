@@ -1,0 +1,4 @@
+comment = 'Test PostgreSQL by planning queries every way pg_plan_advice allows'
+default_version = '1.0'
+module_pathname = '$libdir/test_plan_variants'
+relocatable = true

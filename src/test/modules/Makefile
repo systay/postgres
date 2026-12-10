@@ -43,6 +43,7 @@ SUBDIRS = \
 		  test_parser \
 		  test_pg_dump \
 		  test_plan_advice \
+		  test_plan_variants \
 		  test_predtest \
 		  test_radixtree \
 		  test_rbtree \

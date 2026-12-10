@@ -45,7 +45,9 @@ env:
 
   # Check target for the autoconf builds. Can be set to e.g. check to only
   # test the main regression tests.
-  CHECK: check-world PROVE_FLAGS=--timer
+  # test-plan-variants branch only: run just test_plan_variants. Drop before
+  # sending upstream.
+  CHECK: -C src/test/modules/test_plan_variants check PROVE_FLAGS=--timer
   CHECKFLAGS: -Otarget
 
   # Build test dependencies as part of the build step, to see compiler
@@ -55,7 +57,8 @@ env:
 
   # Can be set to a non-empty value to run a limited set of tests
   # (e.g. --suite regress to only run the main regression tests).
-  MTEST_TARGET:
+  # test-plan-variants branch only: our module plus every contrib suite.
+  MTEST_TARGET: --suite test_plan_variants --suite amcheck --suite auto_explain --suite basic_archive --suite bloom --suite basebackup_to_shell --suite bool_plperl --suite btree_gin --suite btree_gist --suite citext --suite cube --suite dblink --suite dict_int --suite dict_xsyn --suite earthdistance --suite file_fdw --suite fuzzystrmatch --suite hstore --suite hstore_plperl --suite hstore_plpython --suite intarray --suite isn --suite jsonb_plperl --suite jsonb_plpython --suite lo --suite ltree --suite ltree_plpython --suite oid2name --suite pageinspect --suite passwordcheck --suite pg_buffercache --suite pgcrypto --suite pg_freespacemap --suite pg_logicalinspect --suite pg_overexplain --suite pg_plan_advice --suite pg_prewarm --suite pgrowlocks --suite pg_stash_advice --suite pg_stat_statements --suite pgstattuple --suite pg_surgery --suite pg_trgm --suite pg_visibility --suite pg_walinspect --suite postgres_fdw --suite seg --suite sepgsql --suite spi --suite tablefunc --suite tcn --suite test_decoding --suite tsm_system_rows --suite tsm_system_time --suite unaccent --suite vacuumlo --suite xml2
 
   PGCTLTIMEOUT: 120  # avoids spurious failures during parallel tests
   TEMP_CONFIG: ${{ github.workspace }}/src/tools/ci/pg_ci_base.conf
@@ -254,7 +257,9 @@ jobs:
             sel=$(printf '%s\n' "$MSG" | sed -n 's/^ci-os-only: //p' | head -n 1)
             echo "ci-os-only selection: $sel"
           else
-            sel="$all_os"
+            # test-plan-variants branch only: Linux unless a commit asks
+            # for more. Drop before sending upstream.
+            sel="linux"
           fi
           for o in $all_os; do
             if echo " $sel " | grep -qE "[ ,]$o[ ,]"; then
@@ -612,6 +617,26 @@ jobs:
           LANG: C
         run: *meson_test_world_cmd
 
+      # test-plan-variants branch only: fail on checker findings in any
+      # suite's server logs. test_plan_variants' own TAP test checks its
+      # logs itself, with a list of known differences.
+      - &plan_variant_findings_step
+        name: Plan variant findings
+        if: ${{ !cancelled() }}
+        shell: *su_postgres_shell
+        run: |
+          # Write outside build/testrun: grep refuses to read its own output
+          # file and then exits 2 even when it found matches.
+          grep -rE -A14 'plan_variants: (mismatch|roundtrip|checker-error)$' \
+            --exclude-dir=test_plan_variants build/testrun > build/plan_variant_findings.txt || true
+          if [ -s build/plan_variant_findings.txt ]; then
+            cat build/plan_variant_findings.txt
+            exit 1
+          fi
+          grep -rhoE 'plan_variants: summary .*' --exclude-dir=test_plan_variants build/testrun |
+            tr ' ' '\n' | grep -E '^[a-z_]+=' |
+            awk -F= '{s[$1]+=$2} END {for (k in s) print k, s[k]}' | sort
+
       # Test running against existing PG instance.
       #
       # linux-meson-32 chosen because it's currently comparatively fast
@@ -698,6 +723,8 @@ jobs:
       - name: Test world
         shell: *su_postgres_shell
         run: *meson_test_world_cmd
+
+      - *plan_variant_findings_step
 
       - *linux_collect_cores_step
       - *upload_logs_step

@@ -37,9 +37,11 @@ strings_equal_or_both_null(const char *a, const char *b)
 		return strcmp(a, b) == 0;
 }
 
-extern const char *pgpa_identifier_string(const pgpa_identifier *rid);
-extern void pgpa_compute_identifier_by_rti(PlannerInfo *root, Index rti,
-										   pgpa_identifier *rid);
+/* Must be exported for use by test_plan_variants */
+extern PGDLLEXPORT const char *pgpa_identifier_string(const pgpa_identifier *rid);
+extern PGDLLEXPORT void pgpa_compute_identifier_by_rti(PlannerInfo *root,
+													   Index rti,
+													   pgpa_identifier *rid);
 extern int	pgpa_compute_identifiers_by_relids(PlannerInfo *root,
 											   Bitmapset *relids,
 											   pgpa_identifier *rids);
