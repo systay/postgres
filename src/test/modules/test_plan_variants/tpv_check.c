@@ -18,6 +18,7 @@
  */
 #include "postgres.h"
 
+#include <ctype.h>
 #include <limits.h>
 #include <math.h>
 
@@ -38,6 +39,7 @@
 #include "storage/latch.h"
 #include "tcop/dest.h"
 #include "test_plan_variants.h"
+#include "utils/formatting.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
@@ -125,7 +127,18 @@ typedef struct tpv_stats
 	int64		planning_error;
 	int64		baseline_failed;
 	int64		checker_error;
+	int64		variants_tag[4];	/* variants whose advice uses agg_tags[i] */
+	int64		queries_tag[4]; /* checked queries with such a variant */
+	int64		queries_multi_eager;	/* ... placing eagerly two ways */
 } tpv_stats;
+
+/* Aggregation advice, counted to show how much of it the variants reach. */
+static const char *const agg_tags[] = {
+	"HASH_AGG", "GROUP_AGG", "EAGER_AGG", "NO_EAGER_AGG",
+};
+
+StaticAssertDecl(lengthof(agg_tags) == lengthof(((tpv_stats *) 0)->variants_tag),
+				 "agg_tags and tpv_stats disagree");
 
 static bool tpv_check_enabled = false;
 static int	tpv_max_candidates = 50;
@@ -163,6 +176,7 @@ static const char *const ordered_aggs[] = {
 
 static bool fully_ordered(Query *q);
 static bool keeps_plans(Oid funcid, void *context);
+static void count_agg_advice(tpv_result *result);
 
 /*
  * Values that are equal under a nondeterministic collation can differ in
@@ -661,6 +675,7 @@ check_query(tpv_pending *p, ParamListInfo params, Snapshot snapshot)
 	stats.checked++;
 	if (p->count_only)
 		stats.count_only++;
+	count_agg_advice(result);
 
 	/* The plan chosen without advice is the reference. */
 	baseline = linitial(result->variants);
@@ -710,6 +725,89 @@ check_query(tpv_pending *p, ParamListInfo params, Snapshot snapshot)
 	}
 }
 
+/*
+ * Find tag as an advice item in the advice string, not as the end of a
+ * longer tag, as EAGER_AGG ends NO_EAGER_AGG. Returns where the item
+ * starts, or NULL.
+ */
+static const char *
+find_tag(const char *advice, const char *tag)
+{
+	size_t		len = strlen(tag);
+
+	for (const char *c = strstr(advice, tag); c != NULL;
+		 c = strstr(c + 1, tag))
+	{
+		if ((c == advice || !(isalnum((unsigned char) c[-1]) || c[-1] == '_')) &&
+			c[len] == '(')
+			return c;
+	}
+	return NULL;
+}
+
+/* The EAGER_AGG items of the advice, which name where partial aggregates go. */
+static char *
+eager_placement(const char *advice)
+{
+	StringInfoData buf;
+
+	initStringInfo(&buf);
+	for (const char *c = find_tag(advice, "EAGER_AGG"); c != NULL;
+		 c = find_tag(c + 1, "EAGER_AGG"))
+	{
+		int			depth = 0;
+		const char *e = c;
+
+		do
+		{
+			if (*e == '(')
+				depth++;
+			else if (*e == ')')
+				depth--;
+			e++;
+		} while (*e != '\0' && depth > 0);
+		appendBinaryStringInfo(&buf, c, e - c);
+		appendStringInfoChar(&buf, ' ');
+	}
+	return buf.data;
+}
+
+/*
+ * Count the aggregation advice the variants of a checked query use, and
+ * whether they place a partial aggregate in more than one way.
+ */
+static void
+count_agg_advice(tpv_result *result)
+{
+	bool		found[lengthof(agg_tags)] = {0};
+	List	   *placements = NIL;
+
+	foreach_ptr(tpv_variant, v, result->variants)
+	{
+		char	   *placement;
+
+		for (int i = 0; i < lengthof(agg_tags); i++)
+		{
+			if (find_tag(v->advice, agg_tags[i]) != NULL)
+			{
+				stats.variants_tag[i]++;
+				found[i] = true;
+			}
+		}
+		placement = eager_placement(v->advice);
+		if (placement[0] != '\0' &&
+			!list_member(placements, makeString(placement)))
+			placements = lappend(placements, makeString(placement));
+	}
+	for (int i = 0; i < lengthof(agg_tags); i++)
+	{
+		if (found[i])
+			stats.queries_tag[i]++;
+	}
+	if (list_length(placements) >= 2)
+		stats.queries_multi_eager++;
+}
+
 static void
 log_summary(int code, Datum arg)
 {
@@ -734,6 +832,16 @@ log_summary(int code, Datum arg)
 	for (int i = 1; i < TPV_NUM_SKIPS; i++)
 		appendStringInfo(&buf, " skip_%s=%" PRId64,
 						 skip_names[i], stats.skipped[i]);
+	for (int i = 0; i < lengthof(agg_tags); i++)
+	{
+		char	   *name = asc_tolower(agg_tags[i], strlen(agg_tags[i]));
+
+		appendStringInfo(&buf, " variants_%s=%" PRId64 " queries_%s=%" PRId64,
+						 name, stats.variants_tag[i],
+						 name, stats.queries_tag[i]);
+	}
+	appendStringInfo(&buf, " queries_multi_eager=%" PRId64,
+					 stats.queries_multi_eager);
 	ereport(LOG_SERVER_ONLY,
 			(errmsg("plan_variants: summary %s", buf.data),
 			 errhidestmt(true)));

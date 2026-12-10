@@ -474,9 +474,12 @@ build_simple_grouped_rel(PlannerInfo *root, RelOptInfo *rel)
 
 	/*
 	 * If grouped paths for the given simple relation are not considered
-	 * useful, skip building the grouped relation.
+	 * useful, or partial aggregation may not be placed on top of it, skip
+	 * building the grouped relation.  A child rel follows its parent.
 	 */
-	if (!agg_info->agg_useful)
+	if (!agg_info->agg_useful ||
+		((IS_OTHER_REL(rel) ? rel->top_parent : rel)->pgs_mask &
+		 PGS_CONSIDER_EAGER_AGG) == 0)
 		return NULL;
 
 	/* Track the set of relids at which partial aggregation is applied */

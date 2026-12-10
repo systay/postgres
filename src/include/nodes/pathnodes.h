@@ -62,6 +62,17 @@
  * plugin can nudge the planner toward a particular strategy by disabling
  * all of the others, but that doesn't work here: unsetting PGS_SEQSCAN,
  * for instance, would disable both partial and non-partial sequential scans.
+ *
+ * The aggregation bits apply to the rel whose rows are being aggregated:
+ * the scan or join rel itself for eager aggregation and for making the
+ * nullable side of a semijoin unique, and the input rel of the query's
+ * grouping step otherwise, since a grouped rel takes its pgs_mask from its
+ * input.  Unsetting PGS_AGG_HASHED or PGS_AGG_SORTED disables Agg paths of
+ * that strategy; PGS_AGG_SORTED also covers Group and Unique paths.  Unsetting PGS_CONSIDER_EAGER_AGG prevents eager
+ * aggregation from placing a partial aggregate directly on top of the rel,
+ * though a partial aggregate placed lower down can still be joined to it.
+ * Unsetting PGS_AGG_WITHOUT_EAGER disables grouping paths that don't use a
+ * partial aggregate placed by eager aggregation.
  */
 #define PGS_SEQSCAN					0x00000001
 #define PGS_INDEXSCAN				0x00000002
@@ -82,6 +93,10 @@
 #define PGS_CONSIDER_INDEXONLY		0x00010000
 #define PGS_CONSIDER_PARTITIONWISE	0x00020000
 #define PGS_CONSIDER_NONPARTIAL		0x00040000
+#define PGS_AGG_HASHED				0x00080000
+#define PGS_AGG_SORTED				0x00100000
+#define PGS_CONSIDER_EAGER_AGG		0x00200000
+#define PGS_AGG_WITHOUT_EAGER		0x00400000
 
 /*
  * Convenience macros for useful combination of the bits defined above.

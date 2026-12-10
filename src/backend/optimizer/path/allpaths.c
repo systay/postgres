@@ -3531,10 +3531,13 @@ generate_grouped_paths(PlannerInfo *root, RelOptInfo *grouped_rel,
 
 	/*
 	 * We push partial aggregation only to the lowest possible level in the
-	 * join tree that is deemed useful.
+	 * join tree that is deemed useful, and only where it is allowed.  A child
+	 * rel follows its parent.
 	 */
 	if (!bms_equal(agg_info->apply_agg_at, rel->relids) ||
-		!agg_info->agg_useful)
+		!agg_info->agg_useful ||
+		((IS_OTHER_REL(rel) ? rel->top_parent : rel)->pgs_mask &
+		 PGS_CONSIDER_EAGER_AGG) == 0)
 		return;
 
 	MemSet(&agg_costs, 0, sizeof(AggClauseCosts));

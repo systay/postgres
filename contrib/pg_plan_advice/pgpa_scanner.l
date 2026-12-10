@@ -127,6 +127,7 @@ xcinside		[^*/]+
 							 tag == PGPA_TAG_TID_SCAN ||
 							 tag == PGPA_TAG_BITMAP_HEAP_SCAN ||
 							 tag == PGPA_TAG_NO_GATHER ||
+							 tag == PGPA_TAG_NO_EAGER_AGG ||
 							 tag == PGPA_TAG_DO_NOT_SCAN)
 						return TOK_TAG_SIMPLE;
 					else

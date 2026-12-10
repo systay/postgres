@@ -149,6 +149,10 @@ static void pgpa_planner_apply_scan_advice(RelOptInfo *rel,
 										   Bitmapset *scan_indexes,
 										   pgpa_trove_entry *rel_entries,
 										   Bitmapset *rel_indexes);
+static void pgpa_planner_apply_agg_advice(uint64 *pgs_mask_p,
+										  int nrids, pgpa_identifier *rids,
+										  pgpa_trove_entry *rel_entries,
+										  Bitmapset *rel_indexes);
 static uint64 pgpa_join_strategy_mask_from_advice_tag(pgpa_advice_tag_type tag);
 static pgpa_jo_outcome pgpa_join_order_permits_join(int outer_count,
 													int inner_count,
@@ -186,6 +190,16 @@ static void pgpa_validate_rt_identifiers(pgpa_planner_state *pps,
 
 static char *pgpa_bms_to_cstring(Bitmapset *bms);
 static const char *pgpa_jointype_to_cstring(JoinType jointype);
+
+/*
+ * Is this aggregation advice?
+ */
+static inline bool
+pgpa_is_agg_tag(pgpa_advice_tag_type tag)
+{
+	return tag == PGPA_TAG_EAGER_AGG || tag == PGPA_TAG_GROUP_AGG ||
+		tag == PGPA_TAG_HASH_AGG || tag == PGPA_TAG_NO_EAGER_AGG;
+}
 
 /*
  * Install planner-related hooks.
@@ -459,6 +473,9 @@ pgpa_build_simple_rel(PlannerInfo *root, RelOptInfo *rel, RangeTblEntry *rte)
 										   tresult_scan.indexes,
 										   tresult_rel.entries,
 										   tresult_rel.indexes);
+			pgpa_planner_apply_agg_advice(&rel->pgs_mask, 1, rid,
+										  tresult_rel.entries,
+										  tresult_rel.indexes);
 
 			/* Emit debugging message, if enabled. */
 			if (pg_plan_advice_trace_mask && original_mask != rel->pgs_mask)
@@ -490,9 +507,19 @@ pgpa_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Index rti,
 					  RangeTblEntry *rte)
 {
 	pgpa_baserel_state *pbs;
+	pgpa_planner_state *pps;
 
 	if (prev_set_rel_pathlist)
 		(*prev_set_rel_pathlist) (root, rel, rti, rte);
+
+	/*
+	 * setup_eager_aggregation() has run by now; it leaves these lists empty
+	 * when eager aggregation isn't possible at this query level.
+	 */
+	pps = GetPlannerGlobalExtensionState(root->glob, planner_extension_id);
+	if (pps != NULL && root->agg_clause_list != NIL &&
+		root->group_expr_list != NIL)
+		pgpa_planner_get_proot(pps, root)->eager_agg_considered = true;
 
 	/*
 	 * Discard any partial paths, if we were asked to do so. We do this after
@@ -532,6 +559,11 @@ pgpa_joinrel_setup(PlannerInfo *root, RelOptInfo *joinrel,
 		pgpa_planner_apply_joinrel_advice(&joinrel->pgs_mask,
 										  root->plan_name,
 										  pjs);
+		pgpa_planner_apply_agg_advice(&joinrel->pgs_mask,
+									  pjs->outer_count + pjs->inner_count,
+									  pjs->rids,
+									  pjs->rel_entries,
+									  pjs->rel_indexes);
 
 		/* Emit debugging message, if enabled. */
 		if (pg_plan_advice_trace_mask && original_mask != joinrel->pgs_mask)
@@ -802,6 +834,10 @@ pgpa_planner_apply_joinrel_advice(uint64 *pgs_mask_p, char *plan_name,
 		bool		full_match = false;
 		uint64		my_gather_mask = 0;
 		int			my_partitionwise_outcome = 0;	/* >0 yes, <0 no */
+
+		/* pgpa_planner_apply_agg_advice handles aggregation advice. */
+		if (pgpa_is_agg_tag(entry->tag))
+			continue;
 
 		/*
 		 * For GATHER and GATHER_MERGE, if the specified relations exactly
@@ -1209,6 +1245,106 @@ pgpa_planner_apply_join_path_advice(JoinType jointype, uint64 *pgs_mask_p,
 		*pgs_mask_p &= ~(PGS_JOIN_ANY & ~join_mask);
 	if (sj_deny_indexes != NULL && sj_permit_indexes == NULL)
 		*pgs_mask_p &= ~PGS_JOIN_ANY;
+}
+
+/*
+ * Enforce aggregation advice on a scan or join rel whose members have the
+ * given identifiers.
+ *
+ * HASH_AGG and GROUP_AGG name the relations whose rows an aggregation step
+ * aggregates. A grouped rel takes its pgs_mask from the rel it aggregates,
+ * so we restrict the strategy on that rel. When both are given for the same
+ * relations, as when a partial aggregate hashes and the aggregate that
+ * finalizes it sorts, both strategies stay allowed.
+ *
+ * EAGER_AGG says that eager aggregation places its partial aggregate
+ * directly on top of exactly the given relations. So no other rel that
+ * overlaps them may have one, and a rel that contains them all may not be
+ * grouped without it. NO_EAGER_AGG says that no partial aggregate may be
+ * placed on top of any rel containing the given relation.
+ *
+ * Only clear bits here, so that we still respect the enable_* GUCs.
+ */
+static void
+pgpa_planner_apply_agg_advice(uint64 *pgs_mask_p,
+							  int nrids, pgpa_identifier *rids,
+							  pgpa_trove_entry *rel_entries,
+							  Bitmapset *rel_indexes)
+{
+	int			i = -1;
+	uint64		strategy_mask = 0;
+	uint64		clear_mask = 0;
+	Bitmapset  *partial_match = NULL;
+	Bitmapset  *full_match = NULL;
+	Bitmapset  *eager_here = NULL;
+	Bitmapset  *no_eager_here = NULL;
+	int			flags;
+
+	while ((i = bms_next_member(rel_indexes, i)) >= 0)
+	{
+		pgpa_trove_entry *entry = &rel_entries[i];
+		pgpa_itm_type itm;
+
+		if (!pgpa_is_agg_tag(entry->tag))
+			continue;
+
+		/*
+		 * NO_EAGER_AGG targets single relations, and the trove lookup only
+		 * returns advice mentioning one of ours, so this rel contains it.
+		 */
+		if (entry->tag == PGPA_TAG_NO_EAGER_AGG)
+		{
+			no_eager_here = bms_add_member(no_eager_here, i);
+			full_match = bms_add_member(full_match, i);
+			continue;
+		}
+
+		itm = pgpa_identifiers_match_target(nrids, rids, entry->target);
+		Assert(itm != PGPA_ITM_DISJOINT);
+
+		if (itm == PGPA_ITM_EQUAL)
+		{
+			full_match = bms_add_member(full_match, i);
+			if (entry->tag == PGPA_TAG_HASH_AGG)
+				strategy_mask |= PGS_AGG_HASHED;
+			else if (entry->tag == PGPA_TAG_GROUP_AGG)
+				strategy_mask |= PGS_AGG_SORTED;
+			else
+				eager_here = bms_add_member(eager_here, i);
+		}
+		else
+		{
+			partial_match = bms_add_member(partial_match, i);
+			if (entry->tag == PGPA_TAG_EAGER_AGG)
+			{
+				clear_mask |= PGS_CONSIDER_EAGER_AGG;
+				if (itm == PGPA_ITM_TARGETS_ARE_SUBSET)
+					clear_mask |= PGS_AGG_WITHOUT_EAGER;
+			}
+		}
+	}
+
+	flags = PGPA_FB_MATCH_PARTIAL;
+	pgpa_trove_set_flags(rel_entries, partial_match, flags);
+	flags |= PGPA_FB_MATCH_FULL;
+	pgpa_trove_set_flags(rel_entries, full_match, flags);
+
+	/*
+	 * EAGER_AGG for exactly this rel conflicts with NO_EAGER_AGG for any of
+	 * its members; enforce neither.
+	 */
+	if (eager_here != NULL && no_eager_here != NULL)
+	{
+		pgpa_trove_set_flags(rel_entries, eager_here, PGPA_FB_CONFLICTING);
+		pgpa_trove_set_flags(rel_entries, no_eager_here, PGPA_FB_CONFLICTING);
+	}
+	else if (no_eager_here != NULL)
+		clear_mask |= PGS_CONSIDER_EAGER_AGG;
+
+	if (strategy_mask != 0)
+		clear_mask |= (PGS_AGG_HASHED | PGS_AGG_SORTED) & ~strategy_mask;
+
+	*pgs_mask_p &= ~clear_mask;
 }
 
 /*
@@ -1799,6 +1935,10 @@ pgpa_planner_apply_scan_advice(RelOptInfo *rel,
 
 		CHECK_FOR_INTERRUPTS();
 
+		/* pgpa_planner_apply_agg_advice handles aggregation advice. */
+		if (pgpa_is_agg_tag(my_entry->tag))
+			continue;
+
 		just_one_rel = my_entry->target->ttype == PGPA_TARGET_IDENTIFIER
 			|| list_length(my_entry->target->children) == 1;
 
@@ -2043,7 +2183,6 @@ pgpa_planner_append_feedback(List *list, pgpa_trove *trove,
 	for (int i = 0; i < nentries; ++i)
 	{
 		pgpa_trove_entry *entry = &entries[i];
-		DefElem    *item;
 
 		CHECK_FOR_INTERRUPTS();
 
@@ -2056,6 +2195,52 @@ pgpa_planner_append_feedback(List *list, pgpa_trove *trove,
 			!pgpa_walker_would_advise(walker, rt_identifiers,
 									  entry->tag, entry->target))
 			entry->flags |= PGPA_FB_FAILED;
+	}
+
+	/*
+	 * HASH_AGG and GROUP_AGG list the strategies allowed for a set of
+	 * relations, so a plan that also uses a strategy no entry allows doesn't
+	 * follow them, even though it uses the one advised.  That happens when
+	 * the planner can't avoid it: a mixed Agg for grouping sets sorts for any
+	 * set it can't hash.
+	 */
+	for (int i = 0; i < nentries; ++i)
+	{
+		pgpa_trove_entry *entry = &entries[i];
+		pgpa_advice_tag_type other;
+		Bitmapset  *relids;
+		bool		allowed = false;
+
+		if (entry->tag == PGPA_TAG_HASH_AGG)
+			other = PGPA_TAG_GROUP_AGG;
+		else if (entry->tag == PGPA_TAG_GROUP_AGG)
+			other = PGPA_TAG_HASH_AGG;
+		else
+			continue;
+		if ((entry->flags & PGPA_FB_MATCH_FULL) == 0 ||
+			(entry->flags & PGPA_FB_FAILED) != 0 ||
+			!pgpa_walker_would_advise(walker, rt_identifiers, other,
+									  entry->target))
+			continue;
+
+		relids = pgpa_walker_target_relids(walker, rt_identifiers,
+										   entry->target);
+		for (int j = 0; j < nentries; ++j)
+		{
+			if (entries[j].tag == other &&
+				bms_equal(pgpa_walker_target_relids(walker, rt_identifiers,
+													entries[j].target),
+						  relids))
+				allowed = true;
+		}
+		if (!allowed)
+			entry->flags |= PGPA_FB_FAILED;
+	}
+
+	for (int i = 0; i < nentries; ++i)
+	{
+		pgpa_trove_entry *entry = &entries[i];
+		DefElem    *item;
 
 		item = makeDefElem(pgpa_cstring_trove_entry(entry),
 						   (Node *) makeInteger(entry->flags), -1);

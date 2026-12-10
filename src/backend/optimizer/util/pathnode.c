@@ -3064,13 +3064,13 @@ create_unique_path(PlannerInfo *root,
 	pathnode->path.rows = numGroups;
 
 	/*
-	 * Mark the path as disabled if enable_groupagg is off.  While this isn't
-	 * a grouping Agg node, it is the sort-based way of removing duplicates
-	 * and so is the natural counterpart to the AGG_HASHED path that
-	 * enable_hashagg controls; it seems close enough to justify letting that
-	 * switch control it.
+	 * Mark the path as disabled if PGS_AGG_SORTED is unset, as it is when
+	 * enable_groupagg is off.  While this isn't a grouping Agg node, it is
+	 * the sort-based way of removing duplicates and so is the natural
+	 * counterpart to the AGG_HASHED path that PGS_AGG_HASHED controls; it
+	 * seems close enough to justify letting that bit control it.
 	 */
-	if (!enable_groupagg)
+	if ((rel->pgs_mask & PGS_AGG_SORTED) == 0)
 		pathnode->path.disabled_nodes++;
 
 	return pathnode;
@@ -3267,6 +3267,9 @@ create_groupingsets_path(PlannerInfo *root,
 		{
 			Path		sort_path;	/* dummy for result of cost_sort */
 			Path		agg_path;	/* dummy for result of cost_agg */
+
+			/* cost_agg checks the rel's pgs_mask */
+			agg_path.parent = rel;
 
 			if (rollup->is_hashed || is_first_sort)
 			{
