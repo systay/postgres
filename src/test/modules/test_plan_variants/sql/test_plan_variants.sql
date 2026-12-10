@@ -52,4 +52,34 @@ SELECT count(*) BETWEEN 1 AND 6 AS sampled
 FROM plan_variants('SELECT * FROM tpv_a a JOIN tpv_b b ON a.b_id = b.id
                     JOIN tpv_c c ON c.b_val = b.val', 5, 42);
 
+-- Eager aggregation: the planner puts the partial aggregate at one level
+-- only; advice can move it to another, and the variants should include
+-- every level it can move it to.
+LOAD 'pg_plan_advice';
+SET min_eager_agg_group_size = 0;
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+SELECT b.val, count(*), sum(a.id) FROM tpv_a a JOIN tpv_b b ON a.b_id = b.id
+  JOIN tpv_c c ON c.b_val = b.val GROUP BY b.val;
+BEGIN;
+SET LOCAL pg_plan_advice.advice = 'EAGER_AGG(a) NO_EAGER_AGG(b c)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+SELECT b.val, count(*), sum(a.id) FROM tpv_a a JOIN tpv_b b ON a.b_id = b.id
+  JOIN tpv_c c ON c.b_val = b.val GROUP BY b.val;
+SET LOCAL pg_plan_advice.advice = 'EAGER_AGG((a b)) NO_EAGER_AGG(c)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+SELECT b.val, count(*), sum(a.id) FROM tpv_a a JOIN tpv_b b ON a.b_id = b.id
+  JOIN tpv_c c ON c.b_val = b.val GROUP BY b.val;
+SET LOCAL pg_plan_advice.advice = 'EAGER_AGG(b) NO_EAGER_AGG(a c)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+SELECT b.val, count(*), sum(a.id) FROM tpv_a a JOIN tpv_b b ON a.b_id = b.id
+  JOIN tpv_c c ON c.b_val = b.val GROUP BY b.val;
+COMMIT;
+SELECT DISTINCT m[1] AS placement
+FROM plan_variants('SELECT b.val, count(*), sum(a.id) FROM tpv_a a
+                    JOIN tpv_b b ON a.b_id = b.id
+                    JOIN tpv_c c ON c.b_val = b.val GROUP BY b.val') v,
+     regexp_matches(v.advice, '(?:^|[^_])(EAGER_AGG\([^\n]*\))', 'g') m
+ORDER BY 1;
+RESET min_eager_agg_group_size;
+
 DROP TABLE tpv_a, tpv_b, tpv_c;
