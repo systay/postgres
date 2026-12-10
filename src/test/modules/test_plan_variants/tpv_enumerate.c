@@ -700,6 +700,26 @@ relids_known(tpv_level *level, Bitmapset *relids)
 }
 
 /*
+ * Advice for a partial aggregate on the relations at, below a GROUP BY of
+ * the relations grouped.  The planner puts one on the first relation set it
+ * meets where groups are big enough, which may lie outside at, so eager
+ * aggregation is turned off on the grouped relations outside at.
+ */
+static char *
+eager_item(tpv_level *level, Bitmapset *at, Bitmapset *grouped)
+{
+	Bitmapset  *others = bms_difference(grouped, at);
+	char	   *item = psprintf("EAGER_AGG(%s)", relids_target(level, at));
+
+	if (bms_is_empty(others))
+		return item;
+	if (bms_membership(others) == BMS_SINGLETON)
+		return psprintf("%s NO_EAGER_AGG(%s)", item,
+						relids_target(level, others));
+	return psprintf("%s NO_EAGER_AGG%s", item, relids_target(level, others));
+}
+
+/*
  * Keep the items that probe clean, and the choice if two or more remain.
  */
 static void
@@ -829,7 +849,9 @@ probe_level(tpv_ctx *ctx, tpv_level *level, List **choices)
 		{
 			if (bms_is_member(leaf->rti, g->relids) &&
 				bms_membership(g->relids) == BMS_MULTIPLE)
-				eager = lappend(eager, psprintf("EAGER_AGG(%s)", leaf->ident));
+				eager = lappend(eager,
+								eager_item(level, bms_make_singleton(leaf->rti),
+										   g->relids));
 		}
 		foreach_ptr(tpv_joinrel, jr, level->joinrels)
 		{
@@ -837,9 +859,8 @@ probe_level(tpv_ctx *ctx, tpv_level *level, List **choices)
 			if (bms_is_subset(jr->relids, g->relids) &&
 				!bms_equal(jr->relids, g->relids) &&
 				relids_known(level, jr->relids))
-				eager = lappend(eager, psprintf("EAGER_AGG(%s)",
-												relids_target(level,
-															  jr->relids)));
+				eager = lappend(eager, eager_item(level, jr->relids,
+												  g->relids));
 		}
 		add_choice(ctx, choices, eager);
 	}
