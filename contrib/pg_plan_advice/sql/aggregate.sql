@@ -110,4 +110,16 @@ EXPLAIN (COSTS OFF, PLAN_ADVICE)
 	SELECT * FROM agg_dim d WHERE d.id IN (SELECT dim_id FROM agg_other o);
 COMMIT;
 
+-- A mixed Agg for grouping sets hashes, and sorts only for a grouping set
+-- with columns that isn't hashed.  The empty set needs neither.
+BEGIN;
+SET LOCAL pg_plan_advice.advice = 'hash_agg(f)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT dim_id, sum(val) FROM agg_fact f GROUP BY GROUPING SETS ((dim_id), ());
+SET LOCAL pg_plan_advice.advice = 'hash_agg(f)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT dim_id, val, sum(id) FROM agg_fact f
+	 GROUP BY GROUPING SETS ((dim_id), (dim_id, val), ());
+COMMIT;
+
 DROP TABLE agg_fact, agg_dim, agg_other;
