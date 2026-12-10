@@ -771,9 +771,11 @@ pgpa_add_feature(pgpa_plan_walker_context *walker,
  * sorting, and return a new list of active query features that includes
  * them.
  *
- * Its strategy becomes a PGPAQF_HASH_AGG or PGPAQF_GROUP_AGG feature; a
- * mixed-strategy Agg for grouping sets both hashes and sorts, so it becomes
- * both.  A partial aggregate inside a join problem can only have been placed
+ * Its strategy becomes a PGPAQF_HASH_AGG or PGPAQF_GROUP_AGG feature.  A
+ * mixed-strategy Agg for grouping sets hashes, and sorts only if a sorted
+ * grouping hangs off its chain; the empty grouping set is computed without
+ * either, so a mixed Agg whose only other grouping is the empty set is just
+ * hashed.  A partial aggregate inside a join problem can only have been placed
  * there by eager aggregation.  Any other aggregate that isn't a partial one
  * and isn't inside a join problem is the grouping step of its query level,
  * or a DISTINCT step above it, which covers the same relations.  A partial
@@ -787,6 +789,7 @@ pgpa_add_agg_features(pgpa_plan_walker_context *walker, Plan *plan,
 	AggStrategy strategy;
 	AggSplit	aggsplit;
 	int			numCols;
+	bool		sorts;
 
 	if (IsA(plan, Group))
 	{
@@ -813,12 +816,22 @@ pgpa_add_agg_features(pgpa_plan_walker_context *walker, Plan *plan,
 	if (strategy == AGG_PLAIN || numCols == 0)
 		return active_query_features;
 
+	sorts = (strategy == AGG_SORTED);
+	if (strategy == AGG_MIXED)
+	{
+		foreach_node(Agg, phase, ((Agg *) plan)->chain)
+		{
+			if (phase->aggstrategy == AGG_SORTED)
+				sorts = true;
+		}
+	}
+
 	active_query_features = list_copy(active_query_features);
 	if (strategy == AGG_HASHED || strategy == AGG_MIXED)
 		active_query_features =
 			lappend(active_query_features,
 					pgpa_add_feature(walker, PGPAQF_HASH_AGG, plan));
-	if (strategy == AGG_SORTED || strategy == AGG_MIXED)
+	if (sorts)
 		active_query_features =
 			lappend(active_query_features,
 					pgpa_add_feature(walker, PGPAQF_GROUP_AGG, plan));
