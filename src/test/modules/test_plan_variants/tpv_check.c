@@ -21,6 +21,7 @@
 #include <limits.h>
 #include <math.h>
 
+#include "access/transam.h"
 #include "access/xact.h"
 #include "catalog/pg_type_d.h"
 #include "common/hashfn.h"
@@ -282,6 +283,16 @@ scan_walker(Node *node, scan_state *st)
 				st->skip = TPV_SKIP_ORDERED_AGG;
 				return true;
 			}
+		}
+
+		/*
+		 * A user-defined aggregate may depend on its input order as well, as
+		 * one that appends to an array does, and we can't tell which do.
+		 */
+		if (agg->aggorder == NIL && agg->aggfnoid >= FirstNormalObjectId)
+		{
+			st->skip = TPV_SKIP_ORDERED_AGG;
+			return true;
 		}
 
 		/* min() and max() return one of the values that compare equal. */
