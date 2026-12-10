@@ -120,6 +120,16 @@ SET LOCAL pg_plan_advice.advice = 'hash_agg(f)';
 EXPLAIN (COSTS OFF, PLAN_ADVICE)
 	SELECT dim_id, val, sum(id) FROM agg_fact f
 	 GROUP BY GROUPING SETS ((dim_id), (dim_id, val), ());
+-- varbit can't be hashed, so its grouping set is sorted even under
+-- hash_agg, which then fails; allowing both strategies is followed.
+SET LOCAL pg_plan_advice.advice = 'hash_agg(f)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT dim_id, val::bit(8)::varbit AS v, sum(id) FROM agg_fact f
+	 GROUP BY GROUPING SETS ((dim_id), (val::bit(8)::varbit));
+SET LOCAL pg_plan_advice.advice = 'hash_agg(f) group_agg(f)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT dim_id, val::bit(8)::varbit AS v, sum(id) FROM agg_fact f
+	 GROUP BY GROUPING SETS ((dim_id), (val::bit(8)::varbit));
 COMMIT;
 
 DROP TABLE agg_fact, agg_dim, agg_other;
