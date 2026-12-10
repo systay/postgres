@@ -102,7 +102,7 @@ while ($log =~ /plan_variants: summary (.*)$/mg)
 		$total{$k} += $v;
 	}
 }
-note join(' ', map { "$_=$total{$_}" } sort keys %total);
+diag join(' ', map { "$_=$total{$_}" } sort keys %total);
 for my $category (sort keys %findings)
 {
 	note scalar(@{ $findings{$category} }) . " $category findings";
