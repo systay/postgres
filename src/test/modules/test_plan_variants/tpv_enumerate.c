@@ -82,14 +82,13 @@ typedef struct tpv_choice
 } tpv_choice;
 
 /*
- * A GROUP BY over a set of relations, and the relation sets where the
- * planner could place a partial (eager) aggregate below it.
+ * A GROUP BY over a set of relations, and whether the planner put a
+ * partial (eager) aggregate anywhere below it.
  */
 typedef struct tpv_grouping
 {
 	Bitmapset  *relids;
-	bool		eager_considered;
-	List	   *eager;			/* Bitmapset *, apply_agg_at sets */
+	bool		eager_built;
 } tpv_grouping;
 
 /*
@@ -441,11 +440,9 @@ tpv_join_path_setup(PlannerInfo *root, RelOptInfo *joinrel,
 }
 
 /*
- * Record a GROUP BY: the relations it groups and, when eager aggregation
- * was considered, every place the planner built a partial aggregate below
- * it. A partial aggregate is named by the relations it sits on, which a
- * grouped relation records as apply_agg_at; grouped relations of larger
- * joins carry the apply_agg_at of the partial aggregate they contain.
+ * Record a GROUP BY: the relations it groups, and whether the planner
+ * built a grouped relation, one carrying a partial aggregate, anywhere
+ * below it.
  *
  * DISTINCT is left out: a sorted DISTINCT is a Unique node, which advice
  * doesn't name.
@@ -473,8 +470,6 @@ tpv_create_upper_paths(PlannerInfo *root, UpperRelationKind stage,
 	level = get_level(&recording_levels, root->plan_name);
 	g = palloc0_object(tpv_grouping);
 	g->relids = base_relids(root, input_rel->relids);
-	g->eager_considered = root->agg_clause_list != NIL &&
-		root->group_expr_list != NIL;
 
 	for (int i = 1; i < root->simple_rel_array_size; i++)
 	{
@@ -486,12 +481,9 @@ tpv_create_upper_paths(PlannerInfo *root, UpperRelationKind stage,
 	{
 		RelOptInfo *grouped = rel->grouped_rel;
 
-		if (grouped == NULL || grouped->agg_info == NULL ||
-			IS_DUMMY_REL(grouped) || grouped->pathlist == NIL)
-			continue;
-		g->eager = add_relids_once(g->eager,
-								   base_relids(root,
-											   grouped->agg_info->apply_agg_at));
+		if (grouped != NULL && !IS_DUMMY_REL(grouped) &&
+			grouped->pathlist != NIL)
+			g->eager_built = true;
 	}
 	level->groupings = lappend(level->groupings, g);
 	MemoryContextSwitchTo(oldcxt);
@@ -807,9 +799,12 @@ probe_level(tpv_ctx *ctx, tpv_level *level, List **choices)
 	}
 
 	/*
-	 * A GROUP BY hashes or sorts. Where eager aggregation was considered, the
-	 * partial aggregate goes at one of the places the planner built one, or
-	 * nowhere.
+	 * A GROUP BY hashes or sorts.  Where the planner built a partial
+	 * aggregate, it goes nowhere, or on any base relation or join below the
+	 * GROUP BY.  The planner itself builds one only at the lowest level where
+	 * groups are big enough, and at the first such level it meets, so most of
+	 * these hold only once EAGER_AGG has turned it off below; probing drops
+	 * the levels it won't build even then.
 	 */
 	foreach_ptr(tpv_grouping, g, level->groupings)
 	{
@@ -822,7 +817,7 @@ probe_level(tpv_ctx *ctx, tpv_level *level, List **choices)
 		add_choice(ctx, choices,
 				   list_make2(psprintf("HASH_AGG(%s)", target),
 							  psprintf("GROUP_AGG(%s)", target)));
-		if (!g->eager_considered || g->eager == NIL)
+		if (!g->eager_built)
 			continue;
 
 		/* NO_EAGER_AGG takes a list of relations, never a join target. */
@@ -830,12 +825,21 @@ probe_level(tpv_ctx *ctx, tpv_level *level, List **choices)
 			eager = list_make1(psprintf("NO_EAGER_AGG(%s)", target));
 		else
 			eager = list_make1(psprintf("NO_EAGER_AGG%s", target));
-		foreach_node(Bitmapset, at, g->eager)
+		foreach_ptr(tpv_leaf, leaf, level->leaves)
+		{
+			if (bms_is_member(leaf->rti, g->relids) &&
+				bms_membership(g->relids) == BMS_MULTIPLE)
+				eager = lappend(eager, psprintf("EAGER_AGG(%s)", leaf->ident));
+		}
+		foreach_ptr(tpv_joinrel, jr, level->joinrels)
 		{
 			/* A partial aggregate over all of them isn't eager. */
-			if (relids_known(level, at) && !bms_equal(at, g->relids))
+			if (bms_is_subset(jr->relids, g->relids) &&
+				!bms_equal(jr->relids, g->relids) &&
+				relids_known(level, jr->relids))
 				eager = lappend(eager, psprintf("EAGER_AGG(%s)",
-												relids_target(level, at)));
+												relids_target(level,
+															  jr->relids)));
 		}
 		add_choice(ctx, choices, eager);
 	}
