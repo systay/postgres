@@ -1,0 +1,711 @@
+--
+-- Queries shaped after the 22 TPC-H queries, plus outer joins that put a
+-- grouped relation on the nullable side, over the data from
+-- tpch_setup.sql.  Most group the result of a join, where eager
+-- aggregation may place a partial aggregate below it.  Every LIMIT comes
+-- with an ORDER BY over all output columns, so the rows kept don't depend
+-- on the plan.
+--
+-- Q1: pricing summary
+SELECT l_returnflag, l_linestatus, sum(l_quantity) AS sum_qty,
+	   sum(l_extendedprice) AS sum_base_price,
+	   sum(l_extendedprice * (1 - l_discount)) AS sum_disc_price,
+	   sum(l_extendedprice * (1 - l_discount) * (1 + l_tax)) AS sum_charge,
+	   avg(l_quantity) AS avg_qty, avg(l_extendedprice) AS avg_price,
+	   avg(l_discount) AS avg_disc, count(*) AS count_order
+FROM lineitem
+WHERE l_shipdate <= date '1998-12-01' - interval '90 day'
+GROUP BY l_returnflag, l_linestatus
+ORDER BY l_returnflag, l_linestatus;
+ l_returnflag | l_linestatus | sum_qty  | sum_base_price | sum_disc_price |   sum_charge    |       avg_qty       |     avg_price      |        avg_disc        | count_order 
+--------------+--------------+----------+----------------+----------------+-----------------+---------------------+--------------------+------------------------+-------------
+ A            | F            | 14001.00 |    14017379.00 |  12813582.4500 | 13224368.078100 | 25.4101633393829401 | 25439.889292196007 | 0.04958254269449715370 |         551
+ A            | O            | 35180.00 |    35166446.00 |  31870954.1900 | 33042169.629700 | 25.5482933914306463 | 25538.450254175744 | 0.05015186028853454822 |        1377
+ N            | F            | 13774.00 |    13773312.00 |  12471553.0900 | 13021275.509000 | 24.9528985507246377 | 24951.652173913043 | 0.05072106261859582543 |         552
+ N            | O            | 35333.00 |    35342731.00 |  32134619.6000 | 33362539.846500 | 25.7716994894237783 | 25778.797228300511 | 0.04961890243902439024 |        1371
+ R            | F            | 13719.00 |    13726197.00 |  12574976.4800 | 13006641.655500 | 24.9890710382513661 | 25002.180327868852 | 0.04967741935483870968 |         549
+ R            | O            | 35407.00 |    35411911.00 |  32124587.8700 | 33368639.082500 | 25.6944847605224964 | 25698.048621190131 | 0.05010622154779969651 |        1378
+(6 rows)
+
+-- Q2: minimum cost supplier
+SELECT s_acctbal, s_name, n_name, p_partkey, p_mfgr
+FROM part, supplier, partsupp, nation, region
+WHERE p_partkey = ps_partkey AND s_suppkey = ps_suppkey
+  AND p_size = 15 AND p_type LIKE '%BRASS'
+  AND s_nationkey = n_nationkey AND n_regionkey = r_regionkey
+  AND r_name = 'EUROPE'
+  AND ps_supplycost = (
+	SELECT min(ps_supplycost)
+	FROM partsupp, supplier, nation, region
+	WHERE p_partkey = ps_partkey AND s_suppkey = ps_suppkey
+	  AND s_nationkey = n_nationkey AND n_regionkey = r_regionkey
+	  AND r_name = 'EUROPE')
+ORDER BY s_acctbal DESC, n_name, s_name, p_partkey, p_mfgr
+LIMIT 100;
+ s_acctbal |       s_name       | n_name  | p_partkey |     p_mfgr     
+-----------+--------------------+---------+-----------+----------------
+    -63.00 | Supplier#000000001 | GERMANY |        64 | Manufacturer#5
+(1 row)
+
+-- Q3: shipping priority
+SELECT l_orderkey, sum(l_extendedprice * (1 - l_discount)) AS revenue,
+	   o_orderdate, o_shippriority
+FROM customer, orders, lineitem
+WHERE c_mktsegment = 'BUILDING' AND c_custkey = o_custkey
+  AND l_orderkey = o_orderkey
+  AND o_orderdate < date '1995-03-15' AND l_shipdate > date '1995-03-15'
+GROUP BY l_orderkey, o_orderdate, o_shippriority
+ORDER BY revenue DESC NULLS LAST, o_orderdate, l_orderkey, o_shippriority
+LIMIT 10;
+ l_orderkey |   revenue   | o_orderdate | o_shippriority 
+------------+-------------+-------------+----------------
+        160 | 155635.3900 | 01-25-1995  |              0
+        745 |  59143.7500 | 03-11-1995  |              0
+        355 |  55098.6000 | 02-09-1995  |              0
+         30 |  36480.0000 | 01-15-1995  |              0
+        550 |  35359.9000 | 02-24-1995  |              0
+        225 |  28159.5800 | 01-30-1995  |              0
+        420 |  22535.0400 | 02-14-1995  |              0
+       1262 |  20416.0000 | 12-30-1994  |              0
+       1067 |  20353.4100 | 12-15-1994  |              0
+(9 rows)
+
+-- Q4: order priority checking
+SELECT o_orderpriority, count(*) AS order_count
+FROM orders
+WHERE o_orderdate >= date '1993-07-01'
+  AND o_orderdate < date '1993-07-01' + interval '3 month'
+  AND EXISTS (SELECT * FROM lineitem
+			  WHERE l_orderkey = o_orderkey AND l_commitdate < l_receiptdate)
+GROUP BY o_orderpriority
+ORDER BY o_orderpriority;
+ o_orderpriority | order_count 
+-----------------+-------------
+ 1-URGENT        |          15
+ 2-HIGH          |           9
+ 3-MEDIUM        |           2
+ 4-NOT SPECIFIED |           8
+ 5-LOW           |          12
+(5 rows)
+
+-- Q5: local supplier volume
+SELECT n_name, sum(l_extendedprice * (1 - l_discount)) AS revenue
+FROM customer, orders, lineitem, supplier, nation, region
+WHERE c_custkey = o_custkey AND l_orderkey = o_orderkey
+  AND l_suppkey = s_suppkey AND c_nationkey = s_nationkey
+  AND s_nationkey = n_nationkey AND n_regionkey = r_regionkey
+  AND r_name = 'ASIA'
+  AND o_orderdate >= date '1994-01-01'
+  AND o_orderdate < date '1994-01-01' + interval '1 year'
+GROUP BY n_name
+ORDER BY revenue DESC, n_name;
+ n_name  |  revenue   
+---------+------------
+ VIETNAM | 41817.8400
+(1 row)
+
+-- Q6: forecasting revenue change
+SELECT sum(l_extendedprice * l_discount) AS revenue
+FROM lineitem
+WHERE l_shipdate >= date '1994-01-01'
+  AND l_shipdate < date '1994-01-01' + interval '1 year'
+  AND l_discount BETWEEN 0.05 AND 0.07 AND l_quantity < 24;
+  revenue   
+------------
+ 87448.8500
+(1 row)
+
+-- Q7: volume shipping
+SELECT supp_nation, cust_nation, l_year, sum(volume) AS revenue
+FROM (SELECT n1.n_name AS supp_nation, n2.n_name AS cust_nation,
+			 extract(year FROM l_shipdate) AS l_year,
+			 l_extendedprice * (1 - l_discount) AS volume
+	  FROM supplier, lineitem, orders, customer, nation n1, nation n2
+	  WHERE s_suppkey = l_suppkey AND o_orderkey = l_orderkey
+		AND c_custkey = o_custkey AND s_nationkey = n1.n_nationkey
+		AND c_nationkey = n2.n_nationkey
+		AND ((n1.n_name = 'FRANCE' AND n2.n_name = 'GERMANY')
+			 OR (n1.n_name = 'GERMANY' AND n2.n_name = 'FRANCE'))
+		AND l_shipdate BETWEEN date '1995-01-01' AND date '1996-12-31')
+	 AS shipping
+GROUP BY supp_nation, cust_nation, l_year
+ORDER BY supp_nation, cust_nation, l_year;
+ supp_nation | cust_nation | l_year |  revenue   
+-------------+-------------+--------+------------
+ FRANCE      | GERMANY     |   1995 | 49791.9700
+ FRANCE      | GERMANY     |   1996 | 38566.1700
+ GERMANY     | FRANCE      |   1996 |  7276.8000
+(3 rows)
+
+-- Q8: national market share
+SELECT o_year,
+	   sum(CASE WHEN nation = 'BRAZIL' THEN volume ELSE 0 END) /
+	   sum(volume) AS mkt_share
+FROM (SELECT extract(year FROM o_orderdate) AS o_year,
+			 l_extendedprice * (1 - l_discount) AS volume,
+			 n2.n_name AS nation
+	  FROM part, supplier, lineitem, orders, customer, nation n1,
+		   nation n2, region
+	  WHERE p_partkey = l_partkey AND s_suppkey = l_suppkey
+		AND l_orderkey = o_orderkey AND o_custkey = c_custkey
+		AND c_nationkey = n1.n_nationkey AND n1.n_regionkey = r_regionkey
+		AND r_name = 'AMERICA' AND s_nationkey = n2.n_nationkey
+		AND o_orderdate BETWEEN date '1995-01-01' AND date '1996-12-31'
+		AND p_type LIKE 'ECONOMY%') AS all_nations
+GROUP BY o_year
+ORDER BY o_year;
+ o_year |         mkt_share          
+--------+----------------------------
+   1995 | 0.000000000000000000000000
+   1996 | 0.000000000000000000000000
+(2 rows)
+
+-- Q9: product type profit
+SELECT nation, o_year, sum(amount) AS sum_profit
+FROM (SELECT n_name AS nation, extract(year FROM o_orderdate) AS o_year,
+			 l_extendedprice * (1 - l_discount) - ps_supplycost * l_quantity
+			 AS amount
+	  FROM part, supplier, lineitem, partsupp, orders, nation
+	  WHERE s_suppkey = l_suppkey AND ps_suppkey = l_suppkey
+		AND ps_partkey = l_partkey AND p_partkey = l_partkey
+		AND o_orderkey = l_orderkey AND s_nationkey = n_nationkey
+		AND p_name LIKE '%green%') AS profit
+GROUP BY nation, o_year
+ORDER BY nation, o_year DESC;
+    nation    | o_year | sum_profit  
+--------------+--------+-------------
+ CANADA       |   1998 | 338891.5800
+ CANADA       |   1997 | 571882.5000
+ CANADA       |   1996 | 684023.6800
+ CANADA       |   1995 | 587853.2800
+ CANADA       |   1994 | 679899.7400
+ CANADA       |   1993 | 678158.0200
+ CANADA       |   1992 | 562227.3500
+ FRANCE       |   1998 | 208151.7700
+ FRANCE       |   1997 | 381383.1400
+ FRANCE       |   1996 | 425406.3400
+ FRANCE       |   1995 | 582054.3500
+ FRANCE       |   1994 | 448891.8900
+ FRANCE       |   1993 | 314335.6400
+ FRANCE       |   1992 | 398895.1600
+ KENYA        |   1998 | 262907.6100
+ KENYA        |   1997 | 396323.0000
+ KENYA        |   1996 | 335277.1200
+ KENYA        |   1995 | 313013.4700
+ KENYA        |   1994 | 488288.7100
+ KENYA        |   1993 | 397484.5800
+ KENYA        |   1992 | 513090.7200
+ PERU         |   1998 | 200364.4200
+ PERU         |   1997 | 324777.4400
+ PERU         |   1996 | 387998.8900
+ PERU         |   1995 | 313070.0900
+ PERU         |   1994 | 294431.7800
+ PERU         |   1993 | 366809.4000
+ PERU         |   1992 | 328631.4600
+ SAUDI ARABIA |   1998 | 332967.7800
+ SAUDI ARABIA |   1997 | 437730.9200
+ SAUDI ARABIA |   1996 | 467680.0600
+ SAUDI ARABIA |   1995 | 390260.2300
+ SAUDI ARABIA |   1994 | 388480.6700
+ SAUDI ARABIA |   1993 | 415947.4200
+ SAUDI ARABIA |   1992 | 416978.9400
+(35 rows)
+
+-- Q10: returned item reporting
+SELECT c_custkey, c_name, sum(l_extendedprice * (1 - l_discount)) AS revenue,
+	   c_acctbal, n_name, c_phone
+FROM customer, orders, lineitem, nation
+WHERE c_custkey = o_custkey AND l_orderkey = o_orderkey
+  AND o_orderdate >= date '1993-10-01'
+  AND o_orderdate < date '1993-10-01' + interval '3 month'
+  AND l_returnflag = 'R' AND c_nationkey = n_nationkey
+GROUP BY c_custkey, c_name, c_acctbal, c_phone, n_name
+ORDER BY revenue DESC NULLS LAST, c_custkey, c_name, c_acctbal, n_name,
+		 c_phone
+LIMIT 20;
+ c_custkey |       c_name       |  revenue   | c_acctbal |    n_name     | c_phone 
+-----------+--------------------+------------+-----------+---------------+---------
+        10 | Customer#000000010 | 92497.2300 |    430.00 | ETHIOPIA      | 15-170
+        32 | Customer#000000032 | 89664.7500 |    496.00 | VIETNAM       | 31-544
+        61 | Customer#000000061 | 85059.0000 |    933.00 | INDIA         | 18-037
+       133 | Customer#000000133 | 80735.9700 |    349.00 | UNITED STATES | 34-261
+         4 | Customer#000000004 | 76324.2300 |    112.00 | JAPAN         | 22-068
+        19 | Customer#000000019 | 74583.1800 |    907.00 | GERMANY       | 17-323
+       140 | Customer#000000140 | 67368.8700 |    720.00 | SAUDI ARABIA  | 30-380
+        13 | Customer#000000013 | 65509.2900 |    589.00 | KENYA         | 24-221
+       148 | Customer#000000148 | 64280.4300 |     44.00 | ROMANIA       | 29-516
+        67 | Customer#000000067 | 57606.1900 |    151.00 | ARGENTINA     | 11-139
+        38 | Customer#000000038 | 53171.9000 |    814.00 | KENYA         | 24-646
+        56 | Customer#000000056 | 52403.4000 |    668.00 | CHINA         | 28-952
+        28 | Customer#000000028 | 50948.8100 |    284.00 | INDONESIA     | 19-476
+       149 | Customer#000000149 | 46210.4100 |     97.00 | RUSSIA        | 32-533
+        17 | Customer#000000017 | 44067.1500 |    801.00 | ARGENTINA     | 11-289
+        43 | Customer#000000043 | 41464.5000 |    -21.00 | EGYPT         | 14-731
+        53 | Customer#000000053 | 40119.0000 |    509.00 | INDONESIA     | 19-901
+        25 | Customer#000000025 | 39672.3600 |    125.00 | ALGERIA       | 10-425
+        68 | Customer#000000068 | 37337.2800 |    204.00 | EGYPT         | 14-156
+        40 | Customer#000000040 | 33840.9400 |    920.00 | SAUDI ARABIA  | 30-680
+(20 rows)
+
+-- Q11: important stock identification
+SELECT ps_partkey, sum(ps_supplycost * ps_availqty) AS value
+FROM partsupp, supplier, nation
+WHERE ps_suppkey = s_suppkey AND s_nationkey = n_nationkey
+  AND n_name = 'GERMANY'
+GROUP BY ps_partkey
+HAVING sum(ps_supplycost * ps_availqty) > (
+	SELECT sum(ps_supplycost * ps_availqty) * 0.01
+	FROM partsupp, supplier, nation
+	WHERE ps_suppkey = s_suppkey AND s_nationkey = n_nationkey
+	  AND n_name = 'GERMANY')
+ORDER BY value DESC, ps_partkey;
+ ps_partkey |    value    
+------------+-------------
+         74 | 10241532.00
+        138 |  8385860.00
+        106 |  7581571.00
+        128 |  7222670.00
+        134 |  6472404.00
+         96 |  6241371.00
+        118 |  6146280.00
+        108 |  5156690.00
+         86 |  5031371.00
+        124 |  4883224.00
+        140 |  4258521.00
+         98 |  4253900.00
+         76 |  3951571.00
+         64 |  3873256.00
+        130 |  3672241.00
+        114 |  3467644.00
+         88 |  3437910.00
+        196 |  3283770.00
+        120 |  3129361.00
+         66 |  3001971.00
+         54 |  2799346.00
+         78 |  2708720.00
+        110 |  2629881.00
+        136 |  2594350.00
+        200 |  2486601.00
+        186 |  2401700.00
+        104 |  2225664.00
+         56 |  2182571.00
+        100 |  2173801.00
+         68 |  2066330.00
+        190 |  1949921.00
+         44 |  1899036.00
+         90 |  1761121.00
+(33 rows)
+
+-- Q12: shipping modes and order priority
+SELECT l_shipmode,
+	   sum(CASE WHEN o_orderpriority IN ('1-URGENT', '2-HIGH')
+			THEN 1 ELSE 0 END) AS high_line_count,
+	   sum(CASE WHEN o_orderpriority NOT IN ('1-URGENT', '2-HIGH')
+			THEN 1 ELSE 0 END) AS low_line_count
+FROM orders, lineitem
+WHERE o_orderkey = l_orderkey AND l_shipmode IN ('MAIL', 'SHIP')
+  AND l_commitdate < l_receiptdate AND l_shipdate < l_commitdate
+  AND l_receiptdate >= date '1994-01-01'
+  AND l_receiptdate < date '1994-01-01' + interval '1 year'
+GROUP BY l_shipmode
+ORDER BY l_shipmode;
+ l_shipmode | high_line_count | low_line_count 
+------------+-----------------+----------------
+ MAIL       |               8 |             13
+ SHIP       |               7 |             11
+(2 rows)
+
+-- Q13: customer distribution
+SELECT c_count, count(*) AS custdist
+FROM (SELECT c_custkey, count(o_orderkey)
+	  FROM customer LEFT JOIN orders
+		ON c_custkey = o_custkey AND o_comment NOT LIKE '%special%requests%'
+	  GROUP BY c_custkey) AS c_orders (c_custkey, c_count)
+GROUP BY c_count
+ORDER BY custdist DESC, c_count DESC;
+ c_count | custdist 
+---------+----------
+       0 |       50
+       9 |       25
+      17 |       22
+      18 |       20
+       8 |       19
+      10 |        7
+      19 |        4
+      16 |        3
+(8 rows)
+
+-- Q14: promotion effect
+SELECT 100.00 * sum(CASE WHEN p_type LIKE 'PROMO%'
+					THEN l_extendedprice * (1 - l_discount) ELSE 0 END) /
+	   sum(l_extendedprice * (1 - l_discount)) AS promo_revenue
+FROM lineitem, part
+WHERE l_partkey = p_partkey
+  AND l_shipdate >= date '1995-09-01'
+  AND l_shipdate < date '1995-09-01' + interval '1 month';
+    promo_revenue    
+---------------------
+ 16.7780275888753606
+(1 row)
+
+-- Q15: top supplier
+WITH revenue0 AS (
+	SELECT l_suppkey AS supplier_no,
+		   sum(l_extendedprice * (1 - l_discount)) AS total_revenue
+	FROM lineitem
+	WHERE l_shipdate >= date '1996-01-01'
+	  AND l_shipdate < date '1996-01-01' + interval '3 month'
+	GROUP BY l_suppkey)
+SELECT s_suppkey, s_name, s_address, s_phone, total_revenue
+FROM supplier, revenue0
+WHERE s_suppkey = supplier_no
+  AND total_revenue = (SELECT max(total_revenue) FROM revenue0)
+ORDER BY s_suppkey;
+ s_suppkey |       s_name       | s_address | s_phone | total_revenue 
+-----------+--------------------+-----------+---------+---------------
+         9 | Supplier#000000009 | addr9     | 23-179  |   583247.3600
+(1 row)
+
+-- Q16: parts/supplier relationship
+SELECT p_brand, p_type, p_size, count(DISTINCT ps_suppkey) AS supplier_cnt
+FROM partsupp, part
+WHERE p_partkey = ps_partkey AND p_brand <> 'Brand#45'
+  AND p_type NOT LIKE 'MEDIUM POLISHED%'
+  AND p_size IN (49, 14, 23, 45, 19, 3, 36, 9)
+  AND ps_suppkey NOT IN (SELECT s_suppkey FROM supplier
+						 WHERE s_comment LIKE '%Customer%Complaints%')
+GROUP BY p_brand, p_type, p_size
+ORDER BY supplier_cnt DESC, p_brand, p_type, p_size;
+ p_brand  |         p_type          | p_size | supplier_cnt 
+----------+-------------------------+--------+--------------
+ Brand#31 | ECONOMY POLISHED NICKEL |      3 |            4
+ Brand#31 | MEDIUM ANODIZED TIN     |      3 |            4
+ Brand#31 | STANDARD PLATED STEEL   |      3 |            4
+ Brand#35 | ECONOMY POLISHED TIN    |     23 |            4
+ Brand#35 | MEDIUM ANODIZED COPPER  |     23 |            4
+ Brand#35 | STANDARD PLATED BRASS   |     23 |            4
+ Brand#42 | MEDIUM BURNISHED TIN    |      9 |            4
+ Brand#42 | STANDARD POLISHED STEEL |      9 |            4
+ Brand#44 | ECONOMY BRUSHED STEEL   |     19 |            4
+ Brand#44 | MEDIUM BURNISHED BRASS  |     19 |            4
+ Brand#44 | STANDARD POLISHED TIN   |     19 |            4
+ Brand#54 | ECONOMY ANODIZED STEEL  |     45 |            4
+ Brand#54 | MEDIUM PLATED NICKEL    |     45 |            4
+ Brand#54 | STANDARD BRUSHED COPPER |     45 |            4
+ Brand#13 | LARGE PLATED COPPER     |     36 |            3
+ Brand#13 | PROMO ANODIZED NICKEL   |     36 |            3
+ Brand#13 | SMALL BRUSHED BRASS     |     36 |            3
+ Brand#43 | LARGE ANODIZED BRASS    |     14 |            2
+ Brand#43 | PROMO POLISHED STEEL    |     14 |            2
+ Brand#43 | SMALL PLATED TIN        |     14 |            2
+(20 rows)
+
+-- Q17: small-quantity-order revenue
+SELECT sum(l_extendedprice) / 7.0 AS avg_yearly
+FROM lineitem, part
+WHERE p_partkey = l_partkey AND p_brand = 'Brand#23'
+  AND l_quantity < (SELECT 0.2 * avg(l_quantity) FROM lineitem
+					WHERE l_partkey = p_partkey);
+       avg_yearly       
+------------------------
+ 10580.5714285714285714
+(1 row)
+
+-- Q18: large volume customer
+SELECT c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice,
+	   sum(l_quantity)
+FROM customer, orders, lineitem
+WHERE o_orderkey IN (SELECT l_orderkey FROM lineitem GROUP BY l_orderkey
+					 HAVING sum(l_quantity) > 200)
+  AND c_custkey = o_custkey AND o_orderkey = l_orderkey
+GROUP BY c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice
+ORDER BY o_totalprice DESC, o_orderdate, o_orderkey, c_name, c_custkey, 6
+LIMIT 100;
+       c_name       | c_custkey | o_orderkey | o_orderdate | o_totalprice |  sum   
+--------------------+-----------+------------+-------------+--------------+--------
+ Customer#000000032 |        32 |       1483 | 09-02-1997  |      2438.51 | 222.00
+ Customer#000000019 |        19 |       1481 | 06-20-1997  |      2436.57 | 205.00
+ Customer#000000127 |       127 |       1475 | 11-10-1996  |      2430.75 | 219.00
+ Customer#000000085 |        85 |       1469 | 04-02-1996  |      2424.93 | 224.00
+ Customer#000000139 |       139 |       1434 | 09-15-1992  |      2390.98 | 229.00
+ Customer#000000133 |       133 |       1433 | 08-09-1992  |      2390.01 | 217.00
+ Customer#000000125 |       125 |       1432 | 07-03-1992  |      2389.04 | 210.00
+ Customer#000000091 |        91 |       1427 | 07-27-1998  |      2384.19 | 280.00
+ Customer#000000083 |        83 |       1426 | 06-20-1998  |      2383.22 | 225.00
+ Customer#000000041 |        41 |       1420 | 11-10-1997  |      2377.40 | 231.00
+ Customer#000000089 |        89 |       1384 | 03-19-1994  |      2342.48 | 223.00
+ Customer#000000082 |        82 |       1383 | 02-10-1994  |      2341.51 | 215.00
+ Customer#000000047 |        47 |       1378 | 08-09-1993  |      2336.66 | 287.00
+ Customer#000000040 |        40 |       1377 | 07-03-1993  |      2335.69 | 231.00
+ Customer#000000148 |       148 |       1371 | 11-23-1992  |      2329.87 | 238.00
+ Customer#000000040 |        40 |       1334 | 09-20-1995  |      2293.98 | 220.00
+ Customer#000000004 |         4 |       1329 | 03-19-1995  |      2289.13 | 244.00
+ Customer#000000148 |       148 |       1328 | 02-10-1995  |      2288.16 | 237.00
+ Customer#000000106 |       106 |       1322 | 07-03-1994  |      2282.34 | 245.00
+ Customer#000000112 |       112 |       1280 | 10-26-1996  |      2241.60 | 251.00
+ Customer#000000104 |       104 |       1279 | 09-19-1996  |      2240.63 | 243.00
+ Customer#000000055 |        55 |       1272 | 01-04-1996  |      2233.84 | 201.00
+ Customer#000000013 |        13 |       1266 | 05-27-1995  |      2228.02 | 203.00
+ Customer#000000068 |        68 |       1231 | 06-05-1998  |      2194.07 | 258.00
+ Customer#000000019 |        19 |       1224 | 09-19-1997  |      2187.28 | 259.00
+ Customer#000000013 |        13 |       1223 | 08-13-1997  |      2186.31 | 207.00
+ Customer#000000121 |       121 |       1217 | 01-03-1997  |      2180.49 | 210.00
+ Customer#000000025 |        25 |       1182 | 06-18-1993  |      2146.54 | 215.00
+ Customer#000000019 |        19 |       1181 | 05-12-1993  |      2145.57 | 255.00
+ Customer#000000127 |       127 |       1175 | 10-02-1992  |      2139.75 | 266.00
+ Customer#000000119 |       119 |       1174 | 08-26-1992  |      2138.78 | 213.00
+ Customer#000000077 |        77 |       1168 | 01-17-1992  |      2132.96 | 217.00
+ Customer#000000133 |       133 |       1133 | 01-26-1995  |      2099.01 | 222.00
+ Customer#000000125 |       125 |       1132 | 12-20-1994  |      2098.04 | 211.00
+ Customer#000000118 |       118 |       1131 | 11-13-1994  |      2097.07 | 205.00
+ Customer#000000083 |        83 |       1126 | 05-12-1994  |      2092.22 | 273.00
+ Customer#000000076 |        76 |       1125 | 04-05-1994  |      2091.25 | 219.00
+ Customer#000000034 |        34 |       1119 | 08-26-1993  |      2085.43 | 224.00
+ Customer#000000089 |        89 |       1084 | 09-04-1996  |      2051.48 | 229.00
+ Customer#000000076 |        76 |       1082 | 06-22-1996  |      2049.54 | 210.00
+ Customer#000000040 |        40 |       1077 | 12-20-1995  |      2044.69 | 280.00
+ Customer#000000034 |        34 |       1076 | 11-13-1995  |      2043.72 | 225.00
+ Customer#000000142 |       142 |       1070 | 04-05-1995  |      2037.90 | 231.00
+ Customer#000000040 |        40 |       1034 | 03-08-1998  |      2002.98 | 223.00
+ Customer#000000032 |        32 |       1033 | 01-30-1998  |      2002.01 | 215.00
+ Customer#000000148 |       148 |       1028 | 07-29-1997  |      1997.16 | 287.00
+ Customer#000000140 |       140 |       1027 | 06-22-1997  |      1996.19 | 231.00
+ Customer#000000098 |        98 |       1021 | 11-12-1996  |      1990.37 | 238.00
+ Customer#000000104 |       104 |        979 | 08-11-1992  |      1949.63 | 244.00
+ Customer#000000097 |        97 |        978 | 07-05-1992  |      1948.66 | 237.00
+ Customer#000000055 |        55 |        972 | 06-22-1998  |      1942.84 | 245.00
+ Customer#000000061 |        61 |        930 | 03-21-1994  |      1902.10 | 251.00
+ Customer#000000055 |        55 |        929 | 02-12-1994  |      1901.13 | 243.00
+ Customer#000000013 |        13 |        923 | 07-05-1993  |      1895.31 | 252.00
+ Customer#000000005 |         5 |        922 | 05-29-1993  |      1894.34 | 201.00
+ Customer#000000113 |       113 |        916 | 10-19-1992  |      1888.52 | 203.00
+ Customer#000000019 |        19 |        881 | 10-29-1995  |      1854.57 | 258.00
+ Customer#000000011 |        11 |        880 | 09-22-1995  |      1853.60 | 249.00
+ Customer#000000112 |       112 |        873 | 01-06-1995  |      1846.81 | 207.00
+ Customer#000000070 |        70 |        867 | 05-29-1994  |      1840.99 | 210.00
+ Customer#000000125 |       125 |        832 | 06-07-1997  |      1807.04 | 215.00
+ Customer#000000118 |       118 |        831 | 05-01-1997  |      1806.07 | 255.00
+ Customer#000000076 |        76 |        825 | 09-21-1996  |      1800.25 | 266.00
+ Customer#000000070 |        70 |        824 | 08-15-1996  |      1799.28 | 213.00
+ Customer#000000028 |        28 |        818 | 01-06-1996  |      1793.46 | 217.00
+ Customer#000000082 |        82 |        783 | 06-20-1992  |      1759.51 | 222.00
+ Customer#000000076 |        76 |        782 | 05-14-1992  |      1758.54 | 211.00
+ Customer#000000068 |        68 |        781 | 04-07-1992  |      1757.57 | 205.00
+ Customer#000000034 |        34 |        776 | 05-01-1998  |      1752.72 | 273.00
+ Customer#000000026 |        26 |        775 | 03-25-1998  |      1751.75 | 219.00
+ Customer#000000134 |       134 |        769 | 08-15-1997  |      1745.93 | 224.00
+ Customer#000000040 |        40 |        734 | 01-28-1994  |      1711.98 | 229.00
+ Customer#000000032 |        32 |        733 | 12-22-1993  |      1711.01 | 217.00
+ Customer#000000025 |        25 |        732 | 11-15-1993  |      1710.04 | 210.00
+ Customer#000000140 |       140 |        727 | 05-14-1993  |      1705.19 | 280.00
+ Customer#000000133 |       133 |        726 | 04-07-1993  |      1704.22 | 225.00
+ Customer#000000091 |        91 |        720 | 08-28-1992  |      1698.40 | 231.00
+ Customer#000000133 |       133 |        683 | 06-25-1995  |      1662.51 | 215.00
+ Customer#000000097 |        97 |        678 | 12-22-1994  |      1657.66 | 287.00
+ Customer#000000091 |        91 |        677 | 11-15-1994  |      1656.69 | 231.00
+ Customer#000000049 |        49 |        671 | 04-07-1994  |      1650.87 | 238.00
+ Customer#000000089 |        89 |        634 | 02-01-1997  |      1614.98 | 220.00
+ Customer#000000055 |        55 |        629 | 07-31-1996  |      1610.13 | 244.00
+ Customer#000000047 |        47 |        628 | 06-24-1996  |      1609.16 | 237.00
+ Customer#000000005 |         5 |        622 | 11-15-1995  |      1603.34 | 245.00
+ Customer#000000011 |        11 |        580 | 03-10-1998  |      1562.60 | 251.00
+ Customer#000000004 |         4 |        579 | 02-01-1998  |      1561.63 | 243.00
+ Customer#000000112 |       112 |        573 | 06-24-1997  |      1555.81 | 252.00
+ Customer#000000106 |       106 |        572 | 05-18-1997  |      1554.84 | 201.00
+ Customer#000000064 |        64 |        566 | 10-08-1996  |      1549.02 | 203.00
+ Customer#000000118 |       118 |        531 | 03-23-1993  |      1515.07 | 258.00
+ Customer#000000112 |       112 |        530 | 02-14-1993  |      1514.10 | 249.00
+ Customer#000000070 |        70 |        524 | 07-07-1992  |      1508.28 | 259.00
+ Customer#000000062 |        62 |        523 | 05-31-1992  |      1507.31 | 207.00
+ Customer#000000020 |        20 |        517 | 05-18-1998  |      1501.49 | 210.00
+ Customer#000000076 |        76 |        482 | 10-31-1994  |      1467.54 | 215.00
+ Customer#000000068 |        68 |        481 | 09-24-1994  |      1466.57 | 255.00
+ Customer#000000019 |        19 |        474 | 01-08-1994  |      1459.78 | 213.00
+ Customer#000000127 |       127 |        468 | 05-31-1993  |      1453.96 | 217.00
+ Customer#000000032 |        32 |        433 | 06-09-1996  |      1420.01 | 222.00
+(100 rows)
+
+-- Q19: discounted revenue
+SELECT sum(l_extendedprice * (1 - l_discount)) AS revenue
+FROM lineitem, part
+WHERE (p_partkey = l_partkey AND p_brand = 'Brand#12'
+	   AND p_container IN ('SM CASE', 'SM BOX', 'SM PACK', 'SM PKG')
+	   AND l_quantity >= 1 AND l_quantity <= 11
+	   AND p_size BETWEEN 1 AND 5
+	   AND l_shipmode IN ('AIR', 'REG AIR')
+	   AND l_shipinstruct = 'DELIVER IN PERSON')
+   OR (p_partkey = l_partkey AND p_brand = 'Brand#23'
+	   AND p_container IN ('MED BAG', 'MED BOX', 'MED PKG', 'MED PACK')
+	   AND l_quantity >= 10 AND l_quantity <= 20
+	   AND p_size BETWEEN 1 AND 10
+	   AND l_shipmode IN ('AIR', 'REG AIR')
+	   AND l_shipinstruct = 'DELIVER IN PERSON')
+   OR (p_partkey = l_partkey AND p_brand = 'Brand#34'
+	   AND p_container IN ('LG CASE', 'LG BOX', 'LG PACK', 'LG PKG')
+	   AND l_quantity >= 20 AND l_quantity <= 30
+	   AND p_size BETWEEN 1 AND 15
+	   AND l_shipmode IN ('AIR', 'REG AIR')
+	   AND l_shipinstruct = 'DELIVER IN PERSON');
+ revenue 
+---------
+        
+(1 row)
+
+-- Q20: potential part promotion
+SELECT s_name, s_address
+FROM supplier, nation
+WHERE s_suppkey IN (
+	SELECT ps_suppkey FROM partsupp
+	WHERE ps_partkey IN (SELECT p_partkey FROM part
+						 WHERE p_name LIKE 'forest%')
+	  AND ps_availqty > (SELECT 0.5 * sum(l_quantity) FROM lineitem
+						 WHERE l_partkey = ps_partkey
+						   AND l_suppkey = ps_suppkey
+						   AND l_shipdate >= date '1994-01-01'
+						   AND l_shipdate < date '1994-01-01' + interval '1 year'))
+  AND s_nationkey = n_nationkey AND n_name = 'CANADA'
+ORDER BY s_name, s_address;
+ s_name | s_address 
+--------+-----------
+(0 rows)
+
+-- Q21: suppliers who kept orders waiting
+SELECT s_name, count(*) AS numwait
+FROM supplier, lineitem l1, orders, nation
+WHERE s_suppkey = l1.l_suppkey AND o_orderkey = l1.l_orderkey
+  AND o_orderstatus = 'F' AND l1.l_receiptdate > l1.l_commitdate
+  AND EXISTS (SELECT * FROM lineitem l2
+			  WHERE l2.l_orderkey = l1.l_orderkey
+				AND l2.l_suppkey <> l1.l_suppkey)
+  AND NOT EXISTS (SELECT * FROM lineitem l3
+				  WHERE l3.l_orderkey = l1.l_orderkey
+					AND l3.l_suppkey <> l1.l_suppkey
+					AND l3.l_receiptdate > l3.l_commitdate)
+  AND s_nationkey = n_nationkey AND n_name = 'SAUDI ARABIA'
+GROUP BY s_name
+ORDER BY numwait DESC, s_name
+LIMIT 100;
+       s_name       | numwait 
+--------------------+---------
+ Supplier#000000010 |       1
+(1 row)
+
+-- Q22: global sales opportunity
+SELECT cntrycode, count(*) AS numcust, sum(c_acctbal) AS totacctbal
+FROM (SELECT substring(c_phone FROM 1 FOR 2) AS cntrycode, c_acctbal
+	  FROM customer
+	  WHERE substring(c_phone FROM 1 FOR 2)
+			IN ('13', '31', '23', '29', '30', '18', '17')
+		AND c_acctbal > (
+			SELECT avg(c_acctbal) FROM customer
+			WHERE c_acctbal > 0.00
+			  AND substring(c_phone FROM 1 FOR 2)
+				  IN ('13', '31', '23', '29', '30', '18', '17'))
+		AND NOT EXISTS (SELECT * FROM orders WHERE o_custkey = c_custkey))
+	 AS custsale
+GROUP BY cntrycode
+ORDER BY cntrycode;
+ cntrycode | numcust | totacctbal 
+-----------+---------+------------
+ 17        |       1 |     932.00
+ 18        |       1 |     708.00
+ 23        |       1 |     588.00
+ 29        |       1 |     919.00
+ 30        |       1 |     695.00
+ 31        |       1 |     721.00
+(6 rows)
+
+-- O1: grouping over two left joins; customers without orders and orders
+-- without lineitems count as rows of their own.
+SELECT c_mktsegment, count(*), count(o_orderkey), count(l_orderkey),
+	   sum(l_extendedprice)
+FROM customer
+	 LEFT JOIN orders ON o_custkey = c_custkey
+	 LEFT JOIN lineitem ON l_orderkey = o_orderkey
+GROUP BY c_mktsegment
+ORDER BY c_mktsegment;
+ c_mktsegment | count | count | count |     sum     
+--------------+-------+-------+-------+-------------
+ AUTOMOBILE   |  1124 |  1114 |  1107 | 28123466.00
+ BUILDING     |  1089 |  1079 |  1072 | 27599922.00
+ FURNITURE    |  1131 |  1121 |  1114 | 28334637.00
+ HOUSEHOLD    |  1126 |  1116 |  1109 | 28544089.00
+ MACHINERY    |  1122 |  1112 |  1105 | 27995322.00
+(5 rows)
+
+-- O2: the aggregated rows sit on the nullable side of the join.
+SELECT n_name, count(o_orderkey), sum(o_totalprice), max(o_orderdate)
+FROM nation
+	 LEFT JOIN customer ON c_nationkey = n_nationkey
+	 LEFT JOIN orders ON o_custkey = c_custkey
+GROUP BY n_name
+ORDER BY n_name;
+     n_name     | count |    sum    |    max     
+----------------+-------+-----------+------------
+ ALGERIA        |    56 |  95939.75 | 07-21-1998
+ ARGENTINA      |    47 |  82108.18 | 06-14-1998
+ BRAZIL         |    56 |  96785.59 | 05-01-1998
+ CANADA         |    48 |  82599.90 | 07-12-1998
+ CHINA          |    57 |  98455.86 | 05-28-1998
+ EGYPT          |    56 |  96121.14 | 07-09-1998
+ ETHIOPIA       |    57 |  97562.49 | 07-22-1998
+ FRANCE         |    57 |  97966.98 | 07-19-1998
+ GERMANY        |    57 |  98371.47 | 07-16-1998
+ INDIA          |    57 |  98775.96 | 06-27-1998
+ INDONESIA      |    57 |  99180.45 | 06-24-1998
+ IRAN           |    57 |  99584.94 | 07-07-1998
+ IRAQ           |    57 |  98534.43 | 07-04-1998
+ JAPAN          |    57 |  97483.92 | 07-26-1998
+ JORDAN         |    39 |  66121.20 | 05-09-1998
+ KENYA          |    57 |  98292.90 | 06-25-1998
+ MOROCCO        |    57 |  98697.39 | 07-17-1998
+ MOZAMBIQUE     |    57 |  97646.88 | 07-14-1998
+ PERU           |    57 |  98051.37 | 07-11-1998
+ ROMANIA        |    48 |  83493.27 | 06-10-1998
+ RUSSIA         |    57 | 100073.82 | 06-26-1998
+ SAUDI ARABIA   |    38 |  65810.87 | 06-07-1998
+ UNITED KINGDOM |    57 |  99023.31 | 07-27-1998
+ UNITED STATES  |    57 |  97972.80 | 07-24-1998
+ VIETNAM        |    57 |  99669.33 | 06-29-1998
+(25 rows)
+
+-- O3: a full join, grouped by a column that is NULL for unmatched rows.
+SELECT l_shipmode, count(*), count(o_orderkey), sum(o_totalprice)
+FROM orders FULL JOIN lineitem
+	 ON l_orderkey = o_orderkey AND l_shipdate < o_orderdate + 30
+GROUP BY l_shipmode
+ORDER BY l_shipmode;
+ l_shipmode | count | count |    sum     
+------------+-------+-------+------------
+ AIR        |   836 |   199 |  346001.56
+ FOB        |   835 |   195 |  338409.65
+ MAIL       |   836 |   196 |  342018.95
+ RAIL       |   836 |   196 |  340058.58
+ REG AIR    |   836 |   199 |  345276.00
+ SHIP       |   835 |   199 |  343535.82
+ TRUCK      |   836 |   200 |  345927.77
+            |   755 |   755 | 1301380.63
+(8 rows)
+
+-- O4: count(*) over duplicate partsupp rows and a supplier without a
+-- nation.
+SELECT n_name, count(*), sum(ps_availqty), count(DISTINCT ps_partkey)
+FROM supplier
+	 LEFT JOIN nation ON s_nationkey = n_nationkey
+	 JOIN partsupp ON ps_suppkey = s_suppkey
+GROUP BY n_name
+ORDER BY n_name;
+    n_name     | count |  sum   | count 
+---------------+-------+--------+-------
+ CANADA        |    82 | 347781 |    80
+ FRANCE        |    83 | 334094 |    80
+ GERMANY       |    82 | 354663 |    80
+ JORDAN        |    82 | 335381 |    80
+ KENYA         |    83 | 346136 |    80
+ PERU          |    82 | 336170 |    80
+ SAUDI ARABIA  |    82 | 339611 |    80
+ UNITED STATES |    81 | 340898 |    80
+ VIETNAM       |    81 | 336276 |    80
+               |    82 | 343159 |    80
+(10 rows)
+

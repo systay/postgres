@@ -35,8 +35,8 @@ $node->start;
 my $moddir = abs_path("$FindBin::RealBin/..");
 my $outputdir = $PostgreSQL::Test::Utils::tmp_check;
 
-# Run the given tests from this module's sql directory against the tpch
-# database, which the first run creates.
+# Run the given tests from this module's sql directory against the
+# regression_tpch database, which the first run creates.
 sub run_regress
 {
 	my ($name, $pgoptions, $use_existing, @tests) = @_;
@@ -50,7 +50,7 @@ sub run_regress
 		  . $node->host . " "
 		  . "--port="
 		  . $node->port . " "
-		  . "--dbname=tpch "
+		  . "--dbname=regression_tpch "
 		  . ($use_existing ? "--use-existing " : "")
 		  . "--inputdir=\"$moddir\" "
 		  . "--expecteddir=\"$moddir\" "
