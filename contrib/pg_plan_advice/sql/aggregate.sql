@@ -136,8 +136,8 @@ SET LOCAL pg_plan_advice.advice = 'hash_agg(f)';
 EXPLAIN (COSTS OFF, PLAN_ADVICE)
 	SELECT dim_id, val, sum(id) FROM agg_fact f
 	 GROUP BY GROUPING SETS (dim_id, GROUPING SETS (dim_id, CUBE (val)));
--- Input sorted by an index scan can feed a sorted pass for dim_id while val
--- is hashed; if so, hash_agg alone fails, and allowing both is followed.
+-- With input sorted by the index scan, the planner sorts for dim_id and
+-- hashes val: hash_agg alone fails, and allowing both is followed.
 SET LOCAL pg_plan_advice.advice = 'index_scan(f public.agg_fact_dim_id) hash_agg(f)';
 EXPLAIN (COSTS OFF, PLAN_ADVICE)
 	SELECT dim_id, val, sum(id) FROM agg_fact f
