@@ -37,6 +37,8 @@ tests += {
     'tests': [
       't/001_variants_regress.pl',
     ],
-    'test_kwargs': {'priority': 50}
+    # It runs the core regression suite with every query planned many
+    # times over.
+    'test_kwargs': {'priority': 50, 'timeout': 3000}
   },
 }
