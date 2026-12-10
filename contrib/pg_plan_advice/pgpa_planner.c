@@ -2183,7 +2183,6 @@ pgpa_planner_append_feedback(List *list, pgpa_trove *trove,
 	for (int i = 0; i < nentries; ++i)
 	{
 		pgpa_trove_entry *entry = &entries[i];
-		DefElem    *item;
 
 		CHECK_FOR_INTERRUPTS();
 
@@ -2196,6 +2195,52 @@ pgpa_planner_append_feedback(List *list, pgpa_trove *trove,
 			!pgpa_walker_would_advise(walker, rt_identifiers,
 									  entry->tag, entry->target))
 			entry->flags |= PGPA_FB_FAILED;
+	}
+
+	/*
+	 * HASH_AGG and GROUP_AGG list the strategies allowed for a set of
+	 * relations, so a plan that also uses a strategy no entry allows doesn't
+	 * follow them, even though it uses the one advised.  That happens when
+	 * the planner can't avoid it: a mixed Agg for grouping sets sorts for any
+	 * set it can't hash.
+	 */
+	for (int i = 0; i < nentries; ++i)
+	{
+		pgpa_trove_entry *entry = &entries[i];
+		pgpa_advice_tag_type other;
+		Bitmapset  *relids;
+		bool		allowed = false;
+
+		if (entry->tag == PGPA_TAG_HASH_AGG)
+			other = PGPA_TAG_GROUP_AGG;
+		else if (entry->tag == PGPA_TAG_GROUP_AGG)
+			other = PGPA_TAG_HASH_AGG;
+		else
+			continue;
+		if ((entry->flags & PGPA_FB_MATCH_FULL) == 0 ||
+			(entry->flags & PGPA_FB_FAILED) != 0 ||
+			!pgpa_walker_would_advise(walker, rt_identifiers, other,
+									  entry->target))
+			continue;
+
+		relids = pgpa_walker_target_relids(walker, rt_identifiers,
+										   entry->target);
+		for (int j = 0; j < nentries; ++j)
+		{
+			if (entries[j].tag == other &&
+				bms_equal(pgpa_walker_target_relids(walker, rt_identifiers,
+													entries[j].target),
+						  relids))
+				allowed = true;
+		}
+		if (!allowed)
+			entry->flags |= PGPA_FB_FAILED;
+	}
+
+	for (int i = 0; i < nentries; ++i)
+	{
+		pgpa_trove_entry *entry = &entries[i];
+		DefElem    *item;
 
 		item = makeDefElem(pgpa_cstring_trove_entry(entry),
 						   (Node *) makeInteger(entry->flags), -1);

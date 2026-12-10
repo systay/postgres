@@ -132,6 +132,9 @@ extern Index pgpa_scanrelid(Plan *plan);
 extern bool pgpa_is_scan_level_materialize(Plan *plan);
 extern Bitmapset *pgpa_filter_out_join_relids(Bitmapset *relids, List *rtable);
 
+extern Bitmapset *pgpa_walker_target_relids(pgpa_plan_walker_context *walker,
+											pgpa_identifier *rt_identifiers,
+											pgpa_advice_target *target);
 extern bool pgpa_walker_would_advise(pgpa_plan_walker_context *walker,
 									 pgpa_identifier *rt_identifiers,
 									 pgpa_advice_tag_type tag,

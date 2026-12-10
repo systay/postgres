@@ -942,6 +942,44 @@ pgpa_qf_add_plan_rtis(List *active_query_features, Plan *plan, List *rtable)
  * we have no way of knowing whether the planner was forced to emit a plan
  * that conformed to the advice or just happened to do so.
  */
+/*
+ * The RTIs an advice target names, or NULL if any of them can't be found.
+ */
+Bitmapset *
+pgpa_walker_target_relids(pgpa_plan_walker_context *walker,
+						  pgpa_identifier *rt_identifiers,
+						  pgpa_advice_target *target)
+{
+	Index		rtable_length = list_length(walker->pstmt->rtable);
+	Bitmapset  *relids = NULL;
+
+	if (target->ttype == PGPA_TARGET_IDENTIFIER)
+	{
+		Index		rti;
+
+		rti = pgpa_compute_rti_from_identifier(rtable_length, rt_identifiers,
+											   &target->rid);
+		if (rti == 0)
+			return NULL;
+		return bms_make_singleton(rti);
+	}
+
+	Assert(target->ttype == PGPA_TARGET_ORDERED_LIST);
+	foreach_ptr(pgpa_advice_target, child_target, target->children)
+	{
+		Index		rti;
+
+		Assert(child_target->ttype == PGPA_TARGET_IDENTIFIER);
+		rti = pgpa_compute_rti_from_identifier(rtable_length,
+											   rt_identifiers,
+											   &child_target->rid);
+		if (rti == 0)
+			return NULL;
+		relids = bms_add_member(relids, rti);
+	}
+	return relids;
+}
+
 bool
 pgpa_walker_would_advise(pgpa_plan_walker_context *walker,
 						 pgpa_identifier *rt_identifiers,
@@ -991,32 +1029,9 @@ pgpa_walker_would_advise(pgpa_plan_walker_context *walker,
 		return false;
 	}
 
-	if (target->ttype == PGPA_TARGET_IDENTIFIER)
-	{
-		Index		rti;
-
-		rti = pgpa_compute_rti_from_identifier(rtable_length, rt_identifiers,
-											   &target->rid);
-		if (rti == 0)
-			return false;
-		relids = bms_make_singleton(rti);
-	}
-	else
-	{
-		Assert(target->ttype == PGPA_TARGET_ORDERED_LIST);
-		foreach_ptr(pgpa_advice_target, child_target, target->children)
-		{
-			Index		rti;
-
-			Assert(child_target->ttype == PGPA_TARGET_IDENTIFIER);
-			rti = pgpa_compute_rti_from_identifier(rtable_length,
-												   rt_identifiers,
-												   &child_target->rid);
-			if (rti == 0)
-				return false;
-			relids = bms_add_member(relids, rti);
-		}
-	}
+	relids = pgpa_walker_target_relids(walker, rt_identifiers, target);
+	if (relids == NULL)
+		return false;
 
 	switch (tag)
 	{
