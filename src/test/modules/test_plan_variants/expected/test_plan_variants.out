@@ -78,4 +78,149 @@ FROM plan_variants('SELECT * FROM tpv_a a JOIN tpv_b b ON a.b_id = b.id
  t
 (1 row)
 
+-- Eager aggregation: the planner puts the partial aggregate at one level
+-- only; advice can move it to another, and the variants should include
+-- every level it can move it to.
+LOAD 'pg_plan_advice';
+SET min_eager_agg_group_size = 0;
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+SELECT b.val, count(*), sum(a.id) FROM tpv_a a JOIN tpv_b b ON a.b_id = b.id
+  JOIN tpv_c c ON c.b_val = b.val GROUP BY b.val;
+                 QUERY PLAN                  
+---------------------------------------------
+ Finalize HashAggregate
+   Group Key: b.val
+   ->  Hash Join
+         Hash Cond: (b.val = c.b_val)
+         ->  Hash Join
+               Hash Cond: (a.b_id = b.id)
+               ->  Partial HashAggregate
+                     Group Key: a.b_id
+                     ->  Seq Scan on tpv_a a
+               ->  Hash
+                     ->  Seq Scan on tpv_b b
+         ->  Hash
+               ->  Seq Scan on tpv_c c
+ Generated Plan Advice:
+   JOIN_ORDER(a b c)
+   HASH_JOIN(b c)
+   SEQ_SCAN(a b c)
+   EAGER_AGG(a)
+   HASH_AGG((a b c) a)
+   NO_EAGER_AGG(b c)
+   NO_GATHER(a b c)
+(21 rows)
+
+BEGIN;
+SET LOCAL pg_plan_advice.advice = 'EAGER_AGG(a) NO_EAGER_AGG(b c)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+SELECT b.val, count(*), sum(a.id) FROM tpv_a a JOIN tpv_b b ON a.b_id = b.id
+  JOIN tpv_c c ON c.b_val = b.val GROUP BY b.val;
+                 QUERY PLAN                  
+---------------------------------------------
+ Finalize HashAggregate
+   Group Key: b.val
+   ->  Hash Join
+         Hash Cond: (b.val = c.b_val)
+         ->  Hash Join
+               Hash Cond: (a.b_id = b.id)
+               ->  Partial HashAggregate
+                     Group Key: a.b_id
+                     ->  Seq Scan on tpv_a a
+               ->  Hash
+                     ->  Seq Scan on tpv_b b
+         ->  Hash
+               ->  Seq Scan on tpv_c c
+ Supplied Plan Advice:
+   EAGER_AGG(a) /* matched */
+   NO_EAGER_AGG(b) /* matched */
+   NO_EAGER_AGG(c) /* matched */
+ Generated Plan Advice:
+   JOIN_ORDER(a b c)
+   HASH_JOIN(b c)
+   SEQ_SCAN(a b c)
+   EAGER_AGG(a)
+   HASH_AGG((a b c) a)
+   NO_EAGER_AGG(b c)
+   NO_GATHER(a b c)
+(25 rows)
+
+SET LOCAL pg_plan_advice.advice = 'EAGER_AGG((a b)) NO_EAGER_AGG(c)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+SELECT b.val, count(*), sum(a.id) FROM tpv_a a JOIN tpv_b b ON a.b_id = b.id
+  JOIN tpv_c c ON c.b_val = b.val GROUP BY b.val;
+                       QUERY PLAN                        
+---------------------------------------------------------
+ Finalize HashAggregate
+   Group Key: b.val
+   ->  Hash Join
+         Hash Cond: (c.b_val = b.val)
+         ->  Seq Scan on tpv_c c
+         ->  Hash
+               ->  Partial HashAggregate
+                     Group Key: b.val
+                     ->  Hash Join
+                           Hash Cond: (a.b_id = b.id)
+                           ->  Seq Scan on tpv_a a
+                           ->  Hash
+                                 ->  Seq Scan on tpv_b b
+ Supplied Plan Advice:
+   EAGER_AGG((a b)) /* matched */
+   NO_EAGER_AGG(c) /* matched */
+ Generated Plan Advice:
+   JOIN_ORDER(c (a b))
+   HASH_JOIN(b (a b))
+   SEQ_SCAN(c a b)
+   EAGER_AGG((a b))
+   HASH_AGG((a b c) (a b))
+   NO_EAGER_AGG(c)
+   NO_GATHER(a b c)
+(24 rows)
+
+-- b can't take it: sum(a.id) needs a column of a.
+SET LOCAL pg_plan_advice.advice = 'EAGER_AGG(b) NO_EAGER_AGG(a c)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+SELECT b.val, count(*), sum(a.id) FROM tpv_a a JOIN tpv_b b ON a.b_id = b.id
+  JOIN tpv_c c ON c.b_val = b.val GROUP BY b.val;
+                 QUERY PLAN                  
+---------------------------------------------
+ HashAggregate
+   Disabled: true
+   Group Key: b.val
+   ->  Hash Join
+         Hash Cond: (b.val = c.b_val)
+         ->  Hash Join
+               Hash Cond: (a.b_id = b.id)
+               ->  Seq Scan on tpv_a a
+               ->  Hash
+                     ->  Seq Scan on tpv_b b
+         ->  Hash
+               ->  Seq Scan on tpv_c c
+ Supplied Plan Advice:
+   EAGER_AGG(b) /* matched, failed */
+   NO_EAGER_AGG(a) /* matched */
+   NO_EAGER_AGG(c) /* matched */
+ Generated Plan Advice:
+   JOIN_ORDER(a b c)
+   HASH_JOIN(b c)
+   SEQ_SCAN(a b c)
+   HASH_AGG((a b c))
+   NO_EAGER_AGG(a b c)
+   NO_GATHER(a b c)
+(23 rows)
+
+COMMIT;
+SELECT DISTINCT m[1] AS placement
+FROM plan_variants('SELECT b.val, count(*), sum(a.id) FROM tpv_a a
+                    JOIN tpv_b b ON a.b_id = b.id
+                    JOIN tpv_c c ON c.b_val = b.val GROUP BY b.val') v,
+     regexp_matches(v.advice, '(?:^|[^_])(EAGER_AGG\([^\n]*\))', 'g') m
+ORDER BY 1;
+    placement     
+------------------
+ EAGER_AGG((a b))
+ EAGER_AGG(a)
+(2 rows)
+
+RESET min_eager_agg_group_size;
 DROP TABLE tpv_a, tpv_b, tpv_c;

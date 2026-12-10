@@ -69,6 +69,7 @@ SET LOCAL pg_plan_advice.advice = 'EAGER_AGG((a b)) NO_EAGER_AGG(c)';
 EXPLAIN (COSTS OFF, PLAN_ADVICE)
 SELECT b.val, count(*), sum(a.id) FROM tpv_a a JOIN tpv_b b ON a.b_id = b.id
   JOIN tpv_c c ON c.b_val = b.val GROUP BY b.val;
+-- b can't take it: sum(a.id) needs a column of a.
 SET LOCAL pg_plan_advice.advice = 'EAGER_AGG(b) NO_EAGER_AGG(a c)';
 EXPLAIN (COSTS OFF, PLAN_ADVICE)
 SELECT b.val, count(*), sum(a.id) FROM tpv_a a JOIN tpv_b b ON a.b_id = b.id
